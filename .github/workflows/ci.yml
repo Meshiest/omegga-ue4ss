@@ -116,7 +116,9 @@ jobs:
   runtime-windows:
     if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
     needs: test
-    runs-on: windows-latest
+    # windows-latest has VS 2026, whose compiler fails to build zydis and
+    # ImGuiColorTextEdit for UE4SS; windows-2022 has the VS 2022 toolset it builds with
+    runs-on: windows-2022
     permissions:
       contents: write
     # its assets never overlap the Linux job's, so the two don't wait on each other
