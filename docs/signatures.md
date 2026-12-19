@@ -58,9 +58,29 @@ holding the verified GameEngineTick):
 
 | Offset | Check |
 |--------|-------|
-| `UEngine.Tick = 0x308` | slot 97 holds GameEngineTick |
-| `UObject.ProcessConsoleExec = 0x278` | slot 79 is a thunk that jumps into CallFunctionByNameWithArguments (its whole body) |
-| `UObject.ProcessEvent = 0x260` | slot 76 starts with `mov eax, [rdi+0xC]` and compares it with `GUObjectArray+8`: ProcessEvent validating `this` |
+| `UEngine.Tick = 0x300` | slot 96 holds GameEngineTick |
+| `UObject.ProcessConsoleExec = 0x270` | slot 78 is a thunk that jumps into CallFunctionByNameWithArguments (its whole body) |
+| `UObject.ProcessEvent = 0x258` | slot 75 starts with `mov eax, [rdi+0xC]` and compares it with `GUObjectArray+8`: ProcessEvent validating `this` |
+
+A fourth covers `UStruct.InitializeStruct = 0x2F0` (slot 94), which the bridge calls to build
+the transaction actions BR appends (`BR.entity.set_properties`). Every UObject vtable shares
+the verified ProcessEvent; at this slot, those of UClass and UScriptStruct (and their
+subclasses) hold two different functions, and both must open like InitializeStruct: the stride
+from `PropertiesSize` (`mov r32, [rdi+0x58]`) aligned to `MinAlignment`
+(`movsx r32, word [rdi+0x5C]`), then `xor esi, esi` and a call to memset to zero `Dest`. A slot
+later is DestroyStruct, which zeroes nothing, and two slots later is CustomFindProperty
+(`xor eax, eax; ret`), where UE4SS's own derivation (0x300) lands: called there, the action
+comes out with no vtable.
+
+A fifth check covers the field classes, whose slots UE4SS derives from the `[FField]`,
+`[FProperty]` and `[FMulticastDelegateProperty]` sections of `VTableLayout.ini`. It recomputes
+the delegate virtuals the bridge binds Lua through (`GetMulticastDelegate 0x1E0`,
+`AddDelegate 0x1F0`, `RemoveDelegate 0x1F8`) and needs a vtable, at its address point (an
+offset-to-top of 0 and a non-code RTTI word before it), with GetMulticastDelegate returning
+its argument (`mov rax, rsi; ret`) and AddDelegate and RemoveDelegate testing their property
+value first (`test rcx, rcx`). With a layout a slot short, AddDelegate lands on
+SetMulticastDelegate, which frees the delegate argument as if it were the invocation list, and
+snmalloc aborts ("Not allocated by snmalloc").
 
 Any failed check disables UE4SS for that start.
 
@@ -68,6 +88,7 @@ Any failed check disables UE4SS for that start.
 
 | Build | Signatures | Vtables |
 |-------|-----------|---------|
+| EA4 | 10 verified | 5 verified |
 | Release-EA3-CL-16507 | 10 verified | 3 verified |
 | Release-EA3-CL-15729 | 10 verified | 3 verified |
 

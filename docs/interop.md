@@ -197,8 +197,10 @@ dedicated server's stdin console doesn't route through the hook UE4SS uses, so o
 
 The BrickadiaBridge C++ mod listens on a Unix socket, `data/UE4SS/bridge.sock`
 (`$OMEGGA_UE4SS_SOCKET` in the game). It is created owner-only and only accepts clients
-running as the server's user, since a client can run code in the server. Each message is one
-line:
+running as the server's user, since a client can run code in the server. On Windows it is a
+named pipe instead, `\\.\pipe\omegga-ue4ss-` plus the first 16 hex digits of the sha256 of
+the `$OMEGGA_UE4SS_SOCKET` value (its exact UTF-8 bytes, as omegga passes it to the game), so
+the plugin and the mod name it from the same string. Each message is one line:
 
 | Direction | Line |
 |-----------|------|

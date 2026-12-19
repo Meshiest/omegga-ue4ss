@@ -14,8 +14,25 @@ brick.Z_UP = 16
 
 brick.ALL_COLLISION = 0x7F
 
+-- brick assets by name, for builds without BRLuauWorldLibrary:FindAsset
+local assets_by_name
+
 function brick.asset(name)
-    local a = cdo("BRLuauWorldLibrary"):FindAsset(name)
+    local a
+    local find = StaticFindObject(SCRIPT .. "BRLuauWorldLibrary:FindAsset")
+    if find and find:IsValid() then
+        a = cdo("BRLuauWorldLibrary"):FindAsset(name)
+    else
+        if not assets_by_name then
+            assets_by_name = {}
+            -- a Lua array of params here, not a TArray
+            for _, e in ipairs(cdo("BRLuauContentLibrary"):GetAllBrickAssets()) do
+                local asset = e:get()
+                assets_by_name[asset:GetFName():ToString()] = asset
+            end
+        end
+        a = assets_by_name[name]
+    end
     assert(a and a:IsValid(), "no brick asset " .. name)
     return a
 end
@@ -277,7 +294,8 @@ end
 ---   tx.move_entity(entity, transform)
 ---   tx.delete_entity(entity)
 ---   tx.entity_color(entity, slot, {r, g, b, a})
----   tx.physics(entity, bool)
+---   tx.frozen(entity, bool)              -- a frozen entity stays where it is
+---   tx.physics(entity, bool)             -- tx.frozen(entity, not bool)
 ---   tx.connect_joint(jointId, entity, transform)
 ---   tx.disconnect_joint(jointId, entity)
 ---   tx.entity_properties(entity, props)  -- replace its custom properties (BR.entity.set_properties)
@@ -317,11 +335,11 @@ function brick.transaction(player, record)
             rec("RecordSetColor", { ID = id_bytes(id), NewColor = color_bytes(c) })
         else
             rec("RecordSetColorAndMaterial", { ID = id_bytes(id), NewColor = color_bytes(c),
-                NewMaterial = string.pack("B", material_number(material)), NewMaterialAlpha = string.pack("<i4", alpha or 5) })
+                NewMaterial = string.pack("B", material_number(material)), NewMaterialAlpha = string.pack("<i4", alpha or 5), WorldContextObject = ctx() })
         end
     end
     function tx.material(id, material, alpha)
-        rec("RecordSetMaterial", { ID = id_bytes(id), NewMaterial = string.pack("B", material_number(material)), NewMaterialAlpha = string.pack("<i4", alpha or 5) })
+        rec("RecordSetMaterial", { ID = id_bytes(id), NewMaterial = string.pack("B", material_number(material)), NewMaterialAlpha = string.pack("<i4", alpha or 5), WorldContextObject = ctx() })
     end
     function tx.collision(id, channels)
         if channels == true then channels = BR.brick.ALL_COLLISION elseif channels == false then channels = 0 end
@@ -348,7 +366,9 @@ function brick.transaction(player, record)
     function tx.move_entity(e, t) rec("RecordMoveEntity", { ID = entity_id(e), NewTransform = transform(t) }) end
     function tx.delete_entity(e) rec("RecordDeleteEntity", { ID = entity_id(e) }) end
     function tx.entity_color(e, slot, c) rec("RecordSetEntityColor", { ID = entity_id(e), Slot = string.pack("<i4", slot), NewColor = color_bytes(c) }) end
-    function tx.physics(e, on) rec("RecordSetPhysicsEnabled", { ID = entity_id(e), bEnabled = string.pack("B", on and 1 or 0) }) end
+    function tx.frozen(e, frozen) rec("RecordSetFrozen", { ID = entity_id(e), bFrozen = string.pack("B", frozen and 1 or 0) }) end
+    -- EA4 removed the physics switch; freezing an entity is how it stops simulating
+    function tx.physics(e, on) tx.frozen(e, not on) end
     function tx.connect_joint(joint, e, t) rec("RecordConnectJoint", { JointId = id_bytes(joint), EntityID = entity_id(e), Attach = transform(t) }) end
     function tx.disconnect_joint(joint, e) rec("RecordDisconnectJoint", { JointId = id_bytes(joint), EntityID = entity_id(e) }) end
     -- no record function covers this action, so the bridge places it as one would

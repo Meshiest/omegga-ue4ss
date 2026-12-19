@@ -187,7 +187,7 @@ local function entity_lib(fn, ...) return cdo("BRLuauEntityLibrary")[fn](cdo("BR
 --- An entity's id, as transactions name it (tx.move_entity and the others take
 --- the actor too).
 function entity.id(e)
-    return cdo("BRLuauEntityLibrary"):GetId(e, BR.world.context()).ElementID
+    return I.field(cdo("BRLuauEntityLibrary"):GetId(e, BR.world.context()), "ElementID")
 end
 
 --- The entity actor with transaction id `id`, or nil.
@@ -201,7 +201,16 @@ end
 --- the class itself.
 function entity.class(class)
     if type(class) ~= "string" then return class end
-    local c = cdo("BRLuauWorldLibrary"):FindEntityType(class, BR.world.context())
+    local c
+    local find = StaticFindObject(I.SCRIPT .. "BRLuauWorldLibrary:FindEntityType")
+    if find and find:IsValid() then
+        c = cdo("BRLuauWorldLibrary"):FindEntityType(class, BR.world.context())
+    else
+        c = BR.raw.obj(BR.raw.call(cdo("BRLuauContentLibrary"), "BRLuauContentLibrary", "GetEntity", {
+            ID = wirestring(class),
+            World = BR.raw.ptr(BR.world.context()),
+        }).ReturnValue)
+    end
     assert(c and c:IsValid(), "no entity class " .. class)
     return c
 end

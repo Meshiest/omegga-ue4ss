@@ -1,0 +1,104 @@
+diff --git a/UE4SS/xmake.lua b/UE4SS/xmake.lua
+index e232d2f5..5d1db00b 100644
+--- a/UE4SS/xmake.lua
++++ b/UE4SS/xmake.lua
+@@ -126,6 +126,19 @@ target(projectName)
+ 
+         target:add("defines", "UE4SS_LIB_BUILD_GITSHA=\"" .. lastcommit .. "\"", { public = true })
+         target:add("defines", "UE4SS_CONFIGURATION=\"" .. get_config("mode") .. "\"", { public = true })
++
++        -- Same as the configure_file step in UE4SS/CMakeLists.txt: compile the shipped SDK backend
++        -- JSON into SDKGenerator/BuiltinSDKBackend.hpp.
++        import("core.project.config")
++        local gen_dir = path.join((config.builddir or config.buildir)(), "generated", projectName)
++        local template = io.readfile(path.join(target:scriptdir(), "include/SDKGenerator/BuiltinSDKBackend.hpp.in"))
++        local json = io.readfile(path.join(target:scriptdir(), "../assets/UE4SS_SDK_Backends/UE4SS.json"))
++        local header = template:gsub("@UE4SS_SDK_BACKEND_JSON@", function() return json end)
++        local header_path = path.join(gen_dir, "SDKGenerator", "BuiltinSDKBackend.hpp")
++        if not os.isfile(header_path) or io.readfile(header_path) ~= header then
++            io.writefile(header_path, header)
++        end
++        target:add("includedirs", gen_dir, { public = true })
+     end)
+ 
+     on_install(function(target)
+diff --git a/cppmods/xmake.lua b/cppmods/xmake.lua
+index 48b766c7..2f714248 100644
+--- a/cppmods/xmake.lua
++++ b/cppmods/xmake.lua
+@@ -1,2 +1,5 @@
+ includes("KismetDebuggerMod")
+-includes("BrickadiaBridge")
++-- cppmods/BrickadiaBridge is a local, untracked symlink; build it only where it exists.
++if os.isdir(path.join(os.scriptdir(), "BrickadiaBridge")) then
++    includes("BrickadiaBridge")
++end
+diff --git a/deps/first/SinglePassSigScanner/xmake.lua b/deps/first/SinglePassSigScanner/xmake.lua
+index eadebd15..1b8bb3d9 100644
+--- a/deps/first/SinglePassSigScanner/xmake.lua
++++ b/deps/first/SinglePassSigScanner/xmake.lua
+@@ -11,5 +11,5 @@ target(projectName)
+ 
+     add_files("src/**.cpp")
+     
+-    add_deps("Profiler")
++    add_deps("Profiler", "Helpers")
+     add_packages("fmt")
+\ No newline at end of file
+diff --git a/deps/first/patternsleuth_bind/xmake.lua b/deps/first/patternsleuth_bind/xmake.lua
+index fe12d053..ce50b9f7 100644
+--- a/deps/first/patternsleuth_bind/xmake.lua
++++ b/deps/first/patternsleuth_bind/xmake.lua
+@@ -1,7 +1,32 @@
++-- Built by cargo as one staticlib, as the CMake build does through Corrosion. Passing the
++-- cargo.build rule's patternsleuth rlib to rustc with --extern fails with E0463 on current
++-- toolchains, so the bind crate pulls patternsleuth in through its own Cargo.toml instead.
+ target("patternsleuth_bind")
+     set_kind("static")
+-    add_files("src/lib.rs")
+-    add_deps("patternsleuth")
+-    set_values("rust.cratetype", "staticlib")
+ 
+-    add_links("ws2_32", "advapi32", "userenv", "ntdll", "oleaut32", "bcrypt", "ole32", { public = true })
+\ No newline at end of file
++    -- xmake leaves a static target without source files off its dependents' link lines.
++    add_linkdirs("$(buildir)/cargo/patternsleuth_bind/x86_64-pc-windows-msvc/release", { public = true })
++    add_links("patternsleuth_bind", { public = true })
++
++    on_build(function (target)
++        import("lib.detect.find_tool")
++        import("core.project.config")
++        local cargo = assert(find_tool("cargo"), "cargo not found!")
++        local triple = "x86_64-pc-windows-msvc"
++        local target_dir = path.absolute(path.join((config.builddir or config.buildir)(), "cargo", "patternsleuth_bind"))
++        os.vrunv(cargo.program, {
++            "rustc",
++            "--manifest-path=" .. path.join(target:scriptdir(), "Cargo.toml"),
++            "--release",
++            "--target", triple,
++            "--lib",
++            "--crate-type=staticlib",
++            "--target-dir=" .. target_dir,
++        }, { envs = { RUSTFLAGS = "--cfg windows_raw_dylib" } })
++        os.mkdir(path.directory(target:targetfile()))
++        os.cp(path.join(target_dir, triple, "release", "patternsleuth_bind.lib"), target:targetfile())
++    end)
++
++    -- From `--print native-static-libs`.
++    add_links("kernel32", "ntdll", "userenv", "ws2_32", "dbghelp", "synchronization", { public = true })
++    add_links("advapi32", "oleaut32", "bcrypt", "ole32", { public = true })
+diff --git a/deps/third-repo/packages/p/polyhook_2/CMakeLists.txt b/deps/third-repo/packages/p/polyhook_2/CMakeLists.txt
+index eab05215..5bb0467e 100644
+--- a/deps/third-repo/packages/p/polyhook_2/CMakeLists.txt
++++ b/deps/third-repo/packages/p/polyhook_2/CMakeLists.txt
+@@ -9,7 +9,9 @@ add_definitions(-D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
+ 
+ FetchContent_Declare(PolyHook2
+     GIT_REPOSITORY https://github.com/stevemk14ebr/PolyHook_2_0.git
+-    GIT_TAG fd2a88f09c8ae89440858fc52573656141013c7f
++    # Bumped from fd2a88f to match the CMake build (deps/third/CMakeLists.txt);
++    # newer asmjit compiles under MSVC 19.44 (old 1.10.0 hit C2334 in zone.h).
++    GIT_TAG 298d56210b9d9e66cde8f96481d6053925c6ae15
+     GIT_PROGRESS ON)
+ 
+ if (${UE4SS_PolyHook_BUILD_SHARED})

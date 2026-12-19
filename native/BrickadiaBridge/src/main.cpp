@@ -11,9 +11,11 @@
 //   __raw_call(target, path, bytes) -> bytes   (ProcessEvent on a zeroed ParmsSize
 //                                              buffer prefilled from `bytes`)
 //   __addr(object)                 -> integer address
-//   __obj(address)                 -> UObject (nil for 0)
+//   __obj(address)                 -> UObject (nil for 0); an error unless the address is a
+//                                     live object in GUObjectArray
+//   __weak_obj(bytes)              -> UObject or nil, from a FWeakObjectPtr's 8 bytes
 //   __fname(text)                  -> integer FName (ComparisonIndex | Number << 32)
-//   __peek(address, length)        -> bytes (debug; unmapped addresses crash)
+//   __peek(address, length)        -> bytes (an error for memory that isn't readable)
 //   __alloc(bytes)                 -> address of a copy of `bytes`, for params that
 //                                     point at memory (TArray data); __free it after
 //   __free(address)
@@ -66,22 +68,41 @@
 //   __custom_event_post(registry, name, global, scope, target, values) -> receivers
 //                                  queue a custom event on its receivers now, as a Send
 //                                  Custom Event gate would, without one
+//   __luau_native(name, fn)        the game's Luau can call fn as UE4SS.call(name, ...)
+//                                  when name is in the plugin's luau-natives setting:
+//                                  fn(json args) -> json reply (BR.luau.native wraps it);
+//                                  nil instead of fn takes the name away
+//   __luau_eval(code) -> ok, text  run code in the world's Luau (luau.hpp)
+//   __luau_status()                -> { attached, installed, state, installs, error,
+//                                       allowed, functions }
 //
 // The buffer is never destructed: params holding heap memory (FString, TArray)
 // leak, which is acceptable for a test bridge and avoids double frees when Lua
 // copied a pointer out of it. Callers must be on the game thread.
+#ifndef _WIN32
 #include <link.h>
+#include <sys/uio.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
+#include <atomic>
+#include <charconv>
+#include <cstddef>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
@@ -96,10 +117,23 @@
 #include <Unreal/UObjectGlobals.hpp>
 #include <Unreal/Hooks/Hooks.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
+#include <Unreal/UObjectArray.hpp>
 #include <polyhook2/Detour/x64Detour.hpp>
+#include <Zydis/Zydis.h>
 #include <DynamicOutput/DynamicOutput.hpp>
 
+#include "luau.hpp"
+#include "luau_runtime.hpp"
 #include "socket.hpp"
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#define BRIDGE_EXPORT __declspec(dllexport)
+#else
+#define BRIDGE_EXPORT __attribute__((visibility("default")))
+#endif
 
 using namespace RC;
 using namespace RC::Unreal;
@@ -155,13 +189,51 @@ namespace
         return out;
     }
 
+    // Copies n bytes from src, or returns false without faulting when any of
+    // them isn't mapped readable: a pointer read out of a buffer whose layout
+    // changed with a game update must give a Lua error, not crash the server.
+    auto safe_copy(void* dst, uintptr_t src, size_t n) -> bool
+    {
+        if (n == 0) return true;
+        if (!src || src + n < src) return false;
+#ifdef _WIN32
+        for (uintptr_t at = src, end = src + n; at < end;)
+        {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) return false;
+            if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+            if (!(mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                                 PAGE_EXECUTE_WRITECOPY)))
+                return false;
+            at = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        }
+        std::memcpy(dst, reinterpret_cast<const void*>(src), n);
+        return true;
+#else
+        // the kernel copies, and reports EFAULT for unmapped memory instead of faulting
+        iovec local{dst, n}, remote{reinterpret_cast<void*>(src), n};
+        return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+#endif
+    }
+
+    // A peek is at most this long; larger reads are a bug in the caller.
+    constexpr size_t MAX_PEEK = 64 * 1024 * 1024;
+
     auto lua_peek(const LuaMadeSimple::Lua& lua) -> int
     {
-        // Debug read of engine memory the caller already holds a pointer to (from a
-        // param buffer); an address that isn't mapped crashes the server.
+        // Reads engine memory the caller holds a pointer to (from a param buffer).
+        // An unmapped address raises a Lua error.
         auto address = static_cast<uintptr_t>(lua.get_integer());
         auto length = static_cast<size_t>(lua.get_integer());
-        lua.set_string(reinterpret_cast<const uint8_t*>(address), length);
+        if (length > MAX_PEEK) lua.throw_error("__peek: length out of range");
+        std::string bytes(length, '\0');
+        if (!safe_copy(bytes.data(), address, length))
+        {
+            char message[96];
+            std::snprintf(message, sizeof message, "__peek: 0x%llx (+%zu bytes) is not readable memory", static_cast<unsigned long long>(address), length);
+            lua.throw_error(message);
+        }
+        lua.set_string(reinterpret_cast<const uint8_t*>(bytes.data()), length);
         return 1;
     }
 
@@ -344,13 +416,15 @@ namespace
     }
 
     // Custom events. Every Send Custom Event gate ends in one function,
-    //   dispatch(UBRRegistry*, FName name, int32 target, const BCSComponentHandle* sender,
+    //   dispatch(UBRRegistry*, FName name, int32 target, const ResolvedHandle* sender,
     //            TArray<WireValue, TInlineAllocator<8>>* payload)
     // which looks the name up in the registry and queues the payload on each
     // receiver. It is not reflected, so it is found by its opening checks on the
     // registry (the field offsets change between builds, the shape does not):
-    //   cmpb $0, X(%rdi); je; cmpl $3, Y(%rdi); je; test %rsi, %rsi; je
-    // The caller owns the payload and destroys it after the call.
+    //   cmp byte [registry + X], 0; je; cmp dword [registry + Y], 3; je; test name, name; je
+    // (on Windows a stack load sits between the first two). On Linux the caller
+    // destroys the payload after the call; on Windows the dispatcher does (MSVC's
+    // by-value argument rule).
     constexpr size_t WIRE_VALUE_SIZE = 0x28;
     constexpr size_t WIRE_KIND_OFFSET = 0x20;
     constexpr uint8_t WIRE_KIND_STRING = 7;
@@ -367,8 +441,68 @@ namespace
     };
     static_assert(sizeof(EventPayload) == 0x158);
 
-    using DispatchFn = void (*)(UObject* registry, uint64_t name, int32_t target, const uint64_t* sender, EventPayload* payload);
+    // A component handle as the dispatcher resolves it, for the sender and for each
+    // receiver: the registry, the component's type object, the brick index from
+    // the handle's slot, then the handle itself ({ uint32 index, uint32 generation },
+    // valid when the generation is odd).
+#pragma pack(push, 4)
+    struct ResolvedHandle
+    {
+        void* registry;
+        const uint8_t* type;
+        uint32_t brick;
+        uint64_t handle;
+    };
+#pragma pack(pop)
+    static_assert(offsetof(ResolvedHandle, type) == 0x8 && offsetof(ResolvedHandle, brick) == 0x10 &&
+                  offsetof(ResolvedHandle, handle) == 0x14);
 
+    using DispatchFn = void (*)(UObject* registry, uint64_t name, int32_t target, const ResolvedHandle* sender, EventPayload* payload);
+
+    auto component_storage() -> uint8_t*;
+    auto component_data(uint32_t index, uint32_t generation) -> uint8_t*;
+
+#ifdef _WIN32
+    // the largest executable section of the game's exe (its .text)
+    auto executable_code() -> std::pair<const uint8_t*, size_t>
+    {
+        static std::pair<const uint8_t*, size_t> code = [] {
+            std::pair<const uint8_t*, size_t> found{nullptr, 0};
+            auto* image = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
+            auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
+            if (!image || dos->e_magic != IMAGE_DOS_SIGNATURE) return found;
+            auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(image + dos->e_lfanew);
+            if (nt->Signature != IMAGE_NT_SIGNATURE) return found;
+            const IMAGE_SECTION_HEADER* section = IMAGE_FIRST_SECTION(nt);
+            for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section)
+            {
+                if ((section->Characteristics & IMAGE_SCN_MEM_EXECUTE) && section->Misc.VirtualSize > found.second)
+                {
+                    found = {image + section->VirtualAddress, section->Misc.VirtualSize};
+                }
+            }
+            return found;
+        }();
+        return code;
+    }
+
+    // The start of the function holding `address`, from the exe's unwind table
+    // (.pdata), following a split function's chained entries back to its first part.
+    auto function_start(uintptr_t address) -> uintptr_t
+    {
+        DWORD64 image{};
+        const RUNTIME_FUNCTION* entry = RtlLookupFunctionEntry(static_cast<DWORD64>(address), &image, nullptr);
+        for (int depth = 0; entry && depth < 8; ++depth)
+        {
+            auto* info = reinterpret_cast<const uint8_t*>(image + entry->UnwindInfoAddress);
+            // UNWIND_INFO: version and flags, prologue size, unwind code count; a
+            // chained RUNTIME_FUNCTION follows the codes, padded to an even count
+            if (!((info[0] >> 3) & UNW_FLAG_CHAININFO)) return static_cast<uintptr_t>(image + entry->BeginAddress);
+            entry = reinterpret_cast<const RUNTIME_FUNCTION*>(info + 4 + ((info[2] + 1) & ~1) * 2);
+        }
+        return 0;
+    }
+#else
     auto executable_code() -> std::pair<const uint8_t*, size_t>
     {
         static std::pair<const uint8_t*, size_t> code = [] {
@@ -392,15 +526,25 @@ namespace
         }();
         return code;
     }
+#endif
+
+    // The dispatcher's opening checks, as the game's compiler emits them; -1 marks a
+    // wildcard byte. Linux: clang, SysV (registry in rdi, name in rsi). Windows:
+    // clang-cl, Win64 (rcx, rdx), with a stack load between the two compares.
+#ifdef _WIN32
+    constexpr int16_t DISPATCHER_PATTERN[] = {0x80, 0xb9, -1, -1, 0x00, 0x00, 0x00, 0x0f, 0x84, -1, -1, -1, -1, 0x48, 0x8b, -1, 0x24,
+                                              -1,   -1,   -1, -1, 0x83, 0xb9, -1,   -1,   0x00, 0x00, 0x03, 0x74, -1, 0x48, 0x85, 0xd2, 0x74};
+#else
+    constexpr int16_t DISPATCHER_PATTERN[] = {0x80, 0xbf, -1, -1, 0x00, 0x00, 0x00, 0x0f, 0x84, -1, -1, -1, -1,
+                                              0x83, 0xbf, -1, -1, 0x00, 0x00, 0x03, 0x74, -1, 0x48, 0x85, 0xf6, 0x74};
+#endif
 
     auto find_dispatcher() -> uintptr_t
     {
         static uintptr_t address = [] {
             auto [code, size] = executable_code();
-            // -1 marks a wildcard byte
-            static constexpr int16_t pattern[] = {0x80, 0xbf, -1,   -1,   0x00, 0x00, 0x00, 0x0f, 0x84, -1,   -1,   -1, -1,
-                                                  0x83, 0xbf, -1,   -1,   0x00, 0x00, 0x03, 0x74, -1,   0x48, 0x85, 0xf6, 0x74};
-            constexpr size_t len = std::size(pattern);
+            const auto& pattern = DISPATCHER_PATTERN;
+            constexpr size_t len = std::size(DISPATCHER_PATTERN);
             uintptr_t match = 0;
             for (size_t i = 0; code && i + len <= size; ++i)
             {
@@ -413,14 +557,18 @@ namespace
                 match = reinterpret_cast<uintptr_t>(code + i);
             }
             if (!match) return uintptr_t{0};
-            // the checks follow the prologue; the function starts after the int3
-            // padding that ends the previous one
+            // the checks follow the prologue
+#ifdef _WIN32
+            return function_start(match);
+#else
+            // the function starts after the int3 padding that ends the previous one
             auto* p = reinterpret_cast<const uint8_t*>(match);
             for (int back = 1; back < 0x40; ++back)
             {
                 if (p[-back - 1] == 0xcc && p[-back] == 0x55) return match - back;
             }
             return uintptr_t{0};
+#endif
         }();
         return address;
     }
@@ -441,21 +589,28 @@ namespace
     }
 
     // Drops one reference to a WireString, as TSharedPtr's destructor does:
-    // the controller's vtable is { DestroyObject, ~dtor, deleting ~dtor }, and the
-    // counts are atomic int32s after it.
+    // the controller's vtable is { DestroyObject, ~dtor, deleting ~dtor } (Itanium
+    // C++ ABI) or { DestroyObject, scalar deleting ~dtor(flags) } (MSVC C++ ABI),
+    // and the counts are atomic int32s after it.
     auto release_wirestring(const uint8_t* value) -> void
     {
         uint8_t* controller;
         std::memcpy(&controller, value + 8, 8);
         if (!controller) return;
-        auto* shared = reinterpret_cast<int32_t*>(controller + 8);
-        auto* weak = reinterpret_cast<int32_t*>(controller + 12);
+        auto& shared = *reinterpret_cast<int32_t*>(controller + 8);
+        auto& weak = *reinterpret_cast<int32_t*>(controller + 12);
         using Virtual = void (*)(uint8_t*);
         // the controller is a C++ object whose first word is its vtable
         auto* vtable = *reinterpret_cast<Virtual**>(controller);
-        if (__atomic_sub_fetch(shared, 1, __ATOMIC_ACQ_REL) != 0) return;
+        if (std::atomic_ref{shared}.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
         vtable[0](controller);
-        if (__atomic_sub_fetch(weak, 1, __ATOMIC_ACQ_REL) == 0) vtable[2](controller);
+        if (std::atomic_ref{weak}.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+#ifdef _WIN32
+        // flags 1: destroy, then free
+        reinterpret_cast<void (*)(uint8_t*, uint32_t)>(vtable[1])(controller, 1);
+#else
+        vtable[2](controller);
+#endif
     }
 
     struct CustomEvent
@@ -491,11 +646,22 @@ namespace
         ++g_events_next;
     }
 
-    auto dispatch_detour(UObject* registry, uint64_t name, int32_t target, const uint64_t* sender, EventPayload* payload) -> void
+    // set once the dispatcher's code shows its sender is a ResolvedHandle
+    std::atomic<bool> g_sender_resolved{false};
+
+    auto dispatch_detour(UObject* registry, uint64_t name, int32_t target, const ResolvedHandle* sender, EventPayload* payload) -> void
     {
-        if (payload && sender) record_event(name, target, *sender, payload);
+        if (payload && sender)
+        {
+            uint64_t handle = 0;
+            if (g_sender_resolved.load(std::memory_order_relaxed)) std::memcpy(&handle, &sender->handle, 8);
+            record_event(name, target, handle, payload);
+        }
         reinterpret_cast<DispatchFn>(g_dispatch_original)(registry, name, target, sender, payload);
     }
+
+    struct Dispatcher;
+    auto find_dispatcher_parts() -> const Dispatcher*;
 
     // __custom_event_capture() -> the sequence number of the next event, the
     // cursor to start __custom_event_take from. Hooks the dispatcher once.
@@ -505,6 +671,7 @@ namespace
         {
             auto fn = find_dispatcher();
             if (!fn) lua.throw_error("__custom_event_capture: the custom event dispatcher was not found in this build");
+            g_sender_resolved.store(find_dispatcher_parts() != nullptr, std::memory_order_relaxed);
             g_dispatch_detour = std::make_unique<PLH::x64Detour>(fn, reinterpret_cast<uint64_t>(&dispatch_detour), &g_dispatch_original);
             if (!g_dispatch_detour->hook())
             {
@@ -561,26 +728,6 @@ namespace
         return 2;
     }
 
-    // What the dispatcher does once it knows its sender, taken from its own code
-    // so a sender gate isn't needed. Receivers are kept in the registry by key
-    //   { FName name; uint8 bGlobal; int32 scope }    (scope -1 when global, else
-    //                                                  the sending brick's owner)
-    // in a dense compact map (elements 0..Num-1 are all live, 0x48 bytes each),
-    // whose value holds a dense map of target entity id (0 for global) to an
-    // array of receiver component handles at +0x30, and an id the payload carries
-    // at +0x40. Each receiver handle is resolved and handed the payload by the
-    // same two functions the dispatcher calls; their addresses are read from its
-    // call sites, which are checked to be calls first.
-    struct Dispatcher
-    {
-        uint32_t ready_offset;    // cmpb $0, X(%rdi): the registry is set up
-        uint32_t state_offset;    // cmpl $3, Y(%rdi): 3 is shutting down
-        uint32_t receivers_offset; // add $Z, %rdi: the receiver map
-        uintptr_t resolve;        // resolve(out, const handle*): out+0x8 component, out+0x18 valid
-        uintptr_t receiver_class; // the receiver component type's class
-        uintptr_t enqueue;        // enqueue(component, resolved, payload)
-    };
-
     auto call_target(const uint8_t* at) -> uintptr_t
     {
         if (at[0] != 0xe8) return 0;
@@ -589,26 +736,216 @@ namespace
         return reinterpret_cast<uintptr_t>(at + 5 + rel);
     }
 
+    // What the dispatcher does once it knows its sender, read from its own code
+    // so a sender gate isn't needed. Receivers are kept in the registry by key
+    //   { FName name; uint8 bGlobal; int32 scope }    (scope -1 when global, else
+    //                                                  the sending brick's owner)
+    // in a dense compact map (elements 0..Num-1 are all live, 0x48 bytes each),
+    // whose value holds a dense map of target entity id (0 for global) to an
+    // array of receiver component handles at +0x30, and an id the payload carries
+    // at +0x40. The dispatcher resolves each receiver handle inline, through the
+    // component storage (component_data) and a table of component type objects
+    // indexed by the slot's u16 at +4; it skips slots flagged at +6, checks the
+    // type is the receiver class, and hands a ResolvedHandle and the payload to
+    // one enqueue function.
+    struct Dispatcher
+    {
+        uint32_t ready_offset;     // cmp byte [registry + X], 0: the registry is set up
+        uint32_t state_offset;     // cmp dword [registry + Y], 3: 3 is shutting down
+        uint32_t receivers_offset; // lea reg, [registry + Z]: the receiver map
+        uintptr_t types;           // the global holding the type table: { +0x10 data, +0x18 num }
+        const uint8_t* receiver_class;
+        uintptr_t enqueue;         // enqueue(type, const ResolvedHandle*, payload)
+    };
+
+    // One decoded instruction of the dispatcher.
+    struct Decoded
+    {
+        const uint8_t* at;
+        ZydisDecodedInstruction insn;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+
+        auto op(int i) const -> const ZydisDecodedOperand* { return i < insn.operand_count_visible ? &ops[i] : nullptr; }
+        auto is_mem(int i) const -> bool { return op(i) && ops[i].type == ZYDIS_OPERAND_TYPE_MEMORY; }
+        auto is_reg(int i) const -> bool { return op(i) && ops[i].type == ZYDIS_OPERAND_TYPE_REGISTER; }
+        auto is_imm(int i) const -> bool { return op(i) && ops[i].type == ZYDIS_OPERAND_TYPE_IMMEDIATE; }
+        auto reg(int i) const -> ZydisRegister { return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, ops[i].reg.value); }
+        auto base(int i) const -> ZydisRegister { return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, ops[i].mem.base); }
+        auto disp(int i) const -> int64_t { return ops[i].mem.disp.value; }
+        // [base + disp] with no index
+        auto mem_at(int i, ZydisRegister b, int64_t d) const -> bool
+        {
+            return is_mem(i) && base(i) == b && ops[i].mem.index == ZYDIS_REGISTER_NONE && disp(i) == d;
+        }
+        // the address a rip-relative operand or a direct call/jump names, or 0
+        auto target(int i) const -> uintptr_t
+        {
+            if (!op(i)) return 0;
+            if (ops[i].type == ZYDIS_OPERAND_TYPE_MEMORY && ops[i].mem.base != ZYDIS_REGISTER_RIP) return 0;
+            if (ops[i].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && !ops[i].imm.is_relative) return 0;
+            ZyanU64 result;
+            if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&insn, &ops[i], reinterpret_cast<ZyanU64>(at), &result))) return 0;
+            return static_cast<uintptr_t>(result);
+        }
+    };
+
+    // A function's instructions in address order, up to the int3 padding after it.
+    // Branches aren't followed, so cold paths the compiler placed inline come along.
+    auto decode_function(uintptr_t start, size_t max_size) -> std::vector<Decoded>
+    {
+        std::vector<Decoded> out;
+        ZydisDecoder decoder;
+        if (!ZYAN_SUCCESS(ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64))) return out;
+        auto* p = reinterpret_cast<const uint8_t*>(start);
+        for (size_t at = 0; at < max_size;)
+        {
+            Decoded d{p + at};
+            if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, p + at, max_size - at, &d.insn, d.ops))) break;
+            if (d.insn.mnemonic == ZYDIS_MNEMONIC_INT3) break;
+            at += d.insn.length;
+            out.push_back(d);
+        }
+        return out;
+    }
+
+    // The dispatcher's parts, found by what its instructions do rather than where
+    // they sit, so code moving inside it doesn't matter:
+    // - ready and state: its first byte compare of [registry + X] with 0, and its
+    //   first dword compare of [registry + Y] with 3;
+    // - the sender is a ResolvedHandle: it loads the handle from [sender + 0x14];
+    // - the receiver map: the lea [reg + Z] whose result's first qword (the map's
+    //   elements) is added to a found index;
+    // - the inline resolve: it uses the component storage, the page trailer's
+    //   stride (+0xFFF0) and reciprocal (+0xFFF8), and tests the slot's flag at +6;
+    // - the receiver class (found by name) at its last use, then the first direct
+    //   call after that (enqueue), passed [rsp + R] whose registry, type, brick
+    //   and handle are stored at the ResolvedHandle offsets;
+    // - the type table: the last rip-relative qword load before that class use
+    //   other than the storage.
+    auto find_dispatcher_parts_uncached() -> std::optional<Dispatcher>
+    {
+        auto fn = find_dispatcher();
+        auto* storage = component_storage();
+        auto* cls = reinterpret_cast<const uint8_t*>(
+                UObjectGlobals::StaticFindObject<UClass*>(nullptr, nullptr, STR("/Script/Brickadia.BrickComponentType_Event_Custom")));
+        if (!fn || !storage || !cls) return std::nullopt;
+        auto code = decode_function(fn, 0x2000);
+#ifdef _WIN32
+        constexpr ZydisRegister ARG0 = ZYDIS_REGISTER_RCX, ARG3 = ZYDIS_REGISTER_R9;
+#else
+        constexpr ZydisRegister ARG0 = ZYDIS_REGISTER_RDI, ARG3 = ZYDIS_REGISTER_RCX;
+#endif
+        Dispatcher d{};
+        bool ready = false, state = false, sender = false, uses_storage = false, stride = false, reciprocal = false, flag = false;
+        size_t class_use = 0;
+        auto cls_address = reinterpret_cast<uintptr_t>(cls);
+        for (size_t i = 0; i < code.size(); ++i)
+        {
+            const auto& c = code[i];
+            auto m = c.insn.mnemonic;
+            if (m == ZYDIS_MNEMONIC_CMP && c.is_mem(0) && c.base(0) == ARG0 && c.ops[0].mem.index == ZYDIS_REGISTER_NONE && c.is_imm(1))
+            {
+                if (!ready && c.ops[0].size == 8 && c.ops[1].imm.value.u == 0)
+                {
+                    d.ready_offset = static_cast<uint32_t>(c.disp(0));
+                    ready = true;
+                }
+                if (!state && c.ops[0].size == 32 && c.ops[1].imm.value.u == 3)
+                {
+                    d.state_offset = static_cast<uint32_t>(c.disp(0));
+                    state = true;
+                }
+            }
+            if (!sender && m == ZYDIS_MNEMONIC_MOV && c.is_reg(0) && c.ops[0].size == 64 &&
+                c.mem_at(1, ARG3, offsetof(ResolvedHandle, handle)))
+            {
+                sender = true;
+            }
+            for (int o = 0; o < c.insn.operand_count_visible; ++o)
+            {
+                auto t = c.target(o);
+                if (c.is_mem(o) && t == reinterpret_cast<uintptr_t>(storage)) uses_storage = true;
+                // Windows loads cls + 0x30 and the depth at cls + 0x38; Linux loads cls
+                if (c.is_mem(o) && (t == cls_address || t == cls_address + 0x30 || t == cls_address + 0x38)) class_use = i;
+                if (c.is_mem(o) && c.ops[o].mem.base != ZYDIS_REGISTER_RIP)
+                {
+                    if (c.disp(o) == 0xFFF0) stride = true;
+                    if (c.disp(o) == 0xFFF8) reciprocal = true;
+                }
+            }
+            if (m == ZYDIS_MNEMONIC_TEST && c.is_mem(0) && c.ops[0].size == 8 && c.disp(0) == 6 && c.is_imm(1) && c.ops[1].imm.value.u == 1)
+            {
+                flag = true;
+            }
+            if (!d.receivers_offset && m == ZYDIS_MNEMONIC_LEA && c.is_mem(1) && c.ops[1].mem.index == ZYDIS_REGISTER_NONE &&
+                c.base(1) != ZYDIS_REGISTER_RSP && c.base(1) != ZYDIS_REGISTER_RIP && c.disp(1) > 0)
+            {
+                auto map = c.reg(0);
+                for (size_t j = i + 1; j < code.size() && j < i + 64; ++j)
+                {
+                    const auto& a = code[j];
+                    if (a.insn.mnemonic == ZYDIS_MNEMONIC_ADD && a.is_reg(0) && a.ops[0].size == 64 && a.mem_at(1, map, 0))
+                    {
+                        d.receivers_offset = static_cast<uint32_t>(c.disp(1));
+                        break;
+                    }
+                }
+            }
+        }
+        if (!ready || !state || !sender || !d.receivers_offset || !uses_storage || !stride || !reciprocal || !flag || !class_use) return std::nullopt;
+        // enqueue: the first direct call after the receiver class check
+        size_t call = class_use + 1;
+        while (call < code.size() && code[call].insn.mnemonic != ZYDIS_MNEMONIC_CALL) ++call;
+        if (call >= code.size() || !code[call].is_imm(0)) return std::nullopt;
+        d.enqueue = code[call].target(0);
+        // its ResolvedHandle argument: lea reg, [rsp + R] just before the call
+        int64_t resolved = -1;
+        for (size_t j = call; j-- > class_use && j + 4 > call;)
+        {
+            const auto& c = code[j];
+            if (c.insn.mnemonic == ZYDIS_MNEMONIC_LEA && c.is_mem(1) && c.base(1) == ZYDIS_REGISTER_RSP && c.ops[1].mem.index == ZYDIS_REGISTER_NONE)
+            {
+                resolved = c.disp(1);
+                break;
+            }
+        }
+        if (resolved < 0) return std::nullopt;
+        // every field the bridge fills is stored there, at its size
+        auto stored = [&](int64_t at, uint16_t bits) {
+            return std::any_of(code.begin(), code.end(), [&](const Decoded& c) {
+                return c.insn.mnemonic == ZYDIS_MNEMONIC_MOV && c.mem_at(0, ZYDIS_REGISTER_RSP, resolved + at) && c.ops[0].size == bits;
+            });
+        };
+        if (!stored(offsetof(ResolvedHandle, registry), 64) || !stored(offsetof(ResolvedHandle, type), 64) ||
+            !stored(offsetof(ResolvedHandle, brick), 32) || !stored(offsetof(ResolvedHandle, handle), 64))
+        {
+            return std::nullopt;
+        }
+        for (size_t j = class_use; j-- > 0;)
+        {
+            const auto& c = code[j];
+            auto t = c.target(1);
+            if (c.insn.mnemonic == ZYDIS_MNEMONIC_MOV && c.is_reg(0) && c.ops[0].size == 64 && c.is_mem(1) && t &&
+                t != reinterpret_cast<uintptr_t>(storage))
+            {
+                d.types = t;
+                break;
+            }
+        }
+        auto [text, size] = executable_code();
+        auto in_text = [&](uintptr_t a) {
+            return a >= reinterpret_cast<uintptr_t>(text) && a < reinterpret_cast<uintptr_t>(text) + size;
+        };
+        if (!d.types || !in_text(d.enqueue) || d.enqueue == fn) return std::nullopt;
+        d.receiver_class = cls;
+        return d;
+    }
+
     auto find_dispatcher_parts() -> const Dispatcher*
     {
-        static std::optional<Dispatcher> parts = []() -> std::optional<Dispatcher> {
-            auto fn = find_dispatcher();
-            if (!fn) return std::nullopt;
-            auto* p = reinterpret_cast<const uint8_t*>(fn);
-            // offsets of the instructions within this build's dispatcher
-            if (p[0x12] != 0x80 || p[0x13] != 0xbf || p[0x1f] != 0x83 || p[0x20] != 0xbf) return std::nullopt;
-            if (p[0xf9] != 0x48 || p[0xfa] != 0x81 || p[0xfb] != 0xc7) return std::nullopt;
-            Dispatcher d{};
-            std::memcpy(&d.ready_offset, p + 0x14, 4);
-            std::memcpy(&d.state_offset, p + 0x21, 4);
-            std::memcpy(&d.receivers_offset, p + 0xfc, 4);
-            d.resolve = call_target(p + 0x20b);
-            d.receiver_class = call_target(p + 0x223);
-            d.enqueue = call_target(p + 0x24e);
-            // the sender is resolved by the same function as each receiver
-            if (!d.resolve || d.resolve != call_target(p + 0x43) || !d.receiver_class || !d.enqueue) return std::nullopt;
-            return d;
-        }();
+        // a miss is retried: the receiver class may not be loaded yet
+        static std::optional<Dispatcher> parts;
+        if (!parts) parts = find_dispatcher_parts_uncached();
         return parts ? &*parts : nullptr;
     }
 
@@ -692,16 +1029,26 @@ namespace
                 std::memcpy(&num_handles, entry + 0x10, 4);
                 // copied: a receiver's handler could change the list
                 std::vector<uint64_t> list(handles, handles + std::max(num_handles, 0));
-                auto* cls = reinterpret_cast<const uint8_t*>(reinterpret_cast<void* (*)(int)>(d->receiver_class)(0));
                 for (uint64_t handle : list)
                 {
-                    alignas(16) uint8_t resolved[0x40]{};
-                    reinterpret_cast<void (*)(uint8_t*, const uint64_t*)>(d->resolve)(resolved, &handle);
-                    if (!(resolved[0x18] & 1)) continue;
-                    const uint8_t* component;
-                    std::memcpy(&component, resolved + 8, 8);
-                    if (!component || !inline_is_a(component, cls)) continue;
-                    reinterpret_cast<void (*)(const uint8_t*, uint8_t*, EventPayload*)>(d->enqueue)(component, resolved, &payload);
+                    // resolved as the dispatcher does it inline
+                    auto* slot = component_data(static_cast<uint32_t>(handle), static_cast<uint32_t>(handle >> 32));
+                    if (!slot || (slot[6] & 1)) continue;
+                    uint16_t type_index;
+                    std::memcpy(&type_index, slot + 4, 2);
+                    const uint8_t* table;
+                    std::memcpy(&table, reinterpret_cast<const void*>(d->types), 8);
+                    if (!table) continue;
+                    const uint8_t* const* types;
+                    int32_t num_types;
+                    std::memcpy(&types, table + 0x10, 8);
+                    std::memcpy(&num_types, table + 0x18, 4);
+                    if (!types || type_index >= num_types) continue;
+                    const uint8_t* type = types[type_index];
+                    if (!type || !inline_is_a(type, d->receiver_class)) continue;
+                    ResolvedHandle resolved{registry, type, 0, handle};
+                    std::memcpy(&resolved.brick, slot + 8, 4);
+                    reinterpret_cast<void (*)(const uint8_t*, const ResolvedHandle*, EventPayload*)>(d->enqueue)(type, &resolved, &payload);
                     ++delivered;
                 }
                 break;
@@ -736,6 +1083,18 @@ namespace
     // RecordSetEntityColor's native code whose target starts with its prologue
     // and its check of Self+0x28. Some builds inline the record body into the
     // exec thunk and some call it, so the calls one level down are searched too.
+#ifdef _WIN32
+    // push rsi; push rdi; sub rsp, imm32; the stack cookie; then cmp byte [rcx + 0x28], 0
+    constexpr uint8_t TX_GET_PROLOGUE[] = {0x56, 0x57, 0x48, 0x81, 0xec};
+    constexpr uint8_t TX_GET_CHECK[] = {0x80, 0x79, 0x28, 0x00};
+    constexpr size_t TX_GET_CHECK_AT = 0x1b;
+#else
+    // push r14; push rbx; sub rsp, imm32; then cmp byte [rdi + 0x28], 0
+    constexpr uint8_t TX_GET_PROLOGUE[] = {0x41, 0x56, 0x53, 0x48, 0x81, 0xec};
+    constexpr uint8_t TX_GET_CHECK[] = {0x80, 0x7f, 0x28, 0x00};
+    constexpr size_t TX_GET_CHECK_AT = 10;
+#endif
+
     auto find_tx_get() -> uintptr_t
     {
         static uintptr_t address = []() -> uintptr_t {
@@ -744,8 +1103,6 @@ namespace
             auto* code = reinterpret_cast<const uint8_t*>(fn->GetFuncPtr());
             auto [text, size] = executable_code();
             if (!code || !text) return 0;
-            static constexpr uint8_t prologue[] = {0x41, 0x56, 0x53, 0x48, 0x81, 0xec};
-            static constexpr uint8_t check[] = {0x80, 0x7f, 0x28, 0x00};
             constexpr size_t scan = 0x400;
             auto start = reinterpret_cast<uintptr_t>(text);
             // an e8 byte inside another instruction decodes to a junk target
@@ -757,9 +1114,12 @@ namespace
                 {
                     if (p[i] != 0xe8) continue;
                     auto target = call_target(p + i);
-                    if (!in_text(target, 16)) continue;
+                    if (!in_text(target, TX_GET_CHECK_AT + sizeof TX_GET_CHECK)) continue;
                     auto* q = reinterpret_cast<const uint8_t*>(target);
-                    if (std::memcmp(q, prologue, sizeof prologue) == 0 && std::memcmp(q + 10, check, sizeof check) == 0) return target;
+                    if (std::memcmp(q, TX_GET_PROLOGUE, sizeof TX_GET_PROLOGUE) == 0 && std::memcmp(q + TX_GET_CHECK_AT, TX_GET_CHECK, sizeof TX_GET_CHECK) == 0)
+                    {
+                        return target;
+                    }
                 }
                 if (depth == 0) return 0;
                 for (size_t i = 0; i < scan; ++i)
@@ -804,6 +1164,20 @@ namespace
         if (tx[0x5a] == 1) lua.throw_error("__tx_append: the transaction is locked");
         auto size = static_cast<size_t>(script_struct->GetStructureSize());
         if (size == 0 || size + 0x20 > TX_PAGE_CAPACITY) lua.throw_error("__tx_append: the struct doesn't fit a page");
+        // An action is a C++ object whose virtuals the transaction calls. Build
+        // one off to the side first: where UE4SS can't construct the struct, the
+        // result has no vtable, and appending it would crash the game when it
+        // runs. On Linux the slot comes from VTableOffsets.linux.ini, which
+        // the plugin checks against the binary on start.
+        {
+            auto probe = std::make_unique<uint64_t[]>((size + 7) / 8);
+            script_struct->InitializeStruct(probe.get());
+            uintptr_t vtable = probe[0], first = 0;
+            if (!vtable || !safe_copy(&first, vtable, sizeof first) || !first)
+            {
+                lua.throw_error("__tx_append: UE4SS can't construct this action on this platform (no vtable)");
+            }
+        }
         auto*& current = at<uint8_t*>(tx, 0x48);
         if (!current)
         {
@@ -847,8 +1221,16 @@ namespace
     }
 
     // __tx_finish(self, address): what a record function does once an action's
-    // fields are set: the action's fourth virtual says whether it holds
-    // references to fix up, which its page then notes.
+    // fields are set: one of the action's virtuals says whether it holds
+    // references to fix up, which its page then notes. It follows the destructor,
+    // which takes two slots in the Itanium C++ ABI and one in the MSVC one, and a
+    // struct getter.
+#ifdef _WIN32
+    constexpr size_t TX_ACTION_HAS_REFERENCES = 2;
+#else
+    constexpr size_t TX_ACTION_HAS_REFERENCES = 3;
+#endif
+
     auto lua_tx_finish(const LuaMadeSimple::Lua& lua) -> int
     {
         auto self = take_bytes(lua);
@@ -858,8 +1240,14 @@ namespace
         std::memcpy(&tx, self.data() + 0x20, 8);
         if (!tx || !address) lua.throw_error("__tx_finish: nothing appended");
         using Check = bool (*)(void*);
-        auto* vtable = *reinterpret_cast<Check**>(address);
-        if (vtable[3](reinterpret_cast<void*>(address))) at<uint8_t>(at<uint8_t*>(tx, 0x48), 0x16) = 1;
+        Check* vtable = nullptr;
+        Check has_references = nullptr;
+        if (!safe_copy(&vtable, address, sizeof vtable) || !vtable ||
+            !safe_copy(&has_references, reinterpret_cast<uintptr_t>(vtable + TX_ACTION_HAS_REFERENCES), sizeof has_references) || !has_references)
+        {
+            lua.throw_error("__tx_finish: the appended action has no vtable");
+        }
+        if (has_references(reinterpret_cast<void*>(address))) at<uint8_t>(at<uint8_t*>(tx, 0x48), 0x16) = 1;
         return 0;
     }
 
@@ -869,8 +1257,10 @@ namespace
     // on it answers first from per-player overrides set from Lua, matching the
     // tag or its nearest parent ("BR.Permission.Building" covers every building
     // tag below it), and otherwise lets the game decide. The function isn't
-    // reflected; its UFunction's native thunk reads the parameter and calls it,
-    // and the first direct call in that generated thunk is the implementation.
+    // reflected; its UFunction's native thunk reads the parameter and calls it.
+    // The thunk first calls FGameplayTag's struct getter to step the parameter,
+    // so the implementation is the first call whose bool result is stored
+    // straight after it (mov byte [reg], al).
     using HasPermissionFn = bool (*)(UObject* player, uint64_t tag);
 
     struct PlayerOverrides
@@ -901,6 +1291,9 @@ namespace
         for (size_t i = 0; code && i < 0x200; ++i)
         {
             if (code[i] != 0xe8) continue;
+            const uint8_t* next = code + i + 5;
+            if (*next >= 0x40 && *next <= 0x4f) ++next; // a REX prefix
+            if (next[0] != 0x88 || (next[1] & 0xf8) != 0) continue;
             int32_t rel;
             std::memcpy(&rel, code + i + 1, 4);
             return reinterpret_cast<uintptr_t>(code + i + 5 + rel);
@@ -1046,11 +1439,61 @@ namespace
         return 1;
     }
 
+    // Whether `address` is a UObject the engine still knows: the object's
+    // InternalIndex names a GUObjectArray slot that holds this same pointer. The
+    // header is read with safe_copy first, so a stale or garbage address (a field
+    // read at an offset a game update moved) is refused instead of dereferenced.
+    auto live_object(uintptr_t address) -> UObject*
+    {
+        // UObjectBase (vtable, flags, InternalIndex, class, name, outer) fits in
+        // 0x40 bytes; UE4SS reads InternalIndex at the offset it found for this build
+        uint8_t header[0x40];
+        if (address % alignof(void*) != 0 || !safe_copy(header, address, sizeof header)) return nullptr;
+        uintptr_t vtable{};
+        std::memcpy(&vtable, header, sizeof vtable);
+        if (!vtable) return nullptr;
+        auto* obj = reinterpret_cast<UObject*>(address);
+        int32_t index = obj->GetInternalIndex();
+        FUObjectItem* item = index >= 0 ? FUObjectArray::IndexToObject(index) : nullptr;
+        return item && item->GetUObject() == obj ? obj : nullptr;
+    }
+
     auto lua_obj(const LuaMadeSimple::Lua& lua) -> int
     {
         // The address came out of a parameter buffer that the engine filled with a
         // UObject*; Lua has no pointer type, so it travelled as an integer.
-        auto* obj = reinterpret_cast<UObject*>(static_cast<uintptr_t>(lua.get_integer()));
+        auto address = static_cast<uintptr_t>(lua.get_integer());
+        if (address == 0)
+        {
+            lua.set_nil();
+            return 1;
+        }
+        UObject* obj = live_object(address);
+        if (!obj)
+        {
+            char message[96];
+            std::snprintf(message, sizeof message, "__obj: 0x%llx is not a live UObject", static_cast<unsigned long long>(address));
+            lua.throw_error(message);
+        }
+        LuaType::auto_construct_object(lua, obj);
+        return 1;
+    }
+
+    // A FWeakObjectPtr's 8 bytes (ObjectIndex, ObjectSerialNumber), as reflected
+    // WeakObjectProperty fields hold them, resolved the engine's way: nil when
+    // the slot was reused or the object is gone.
+    auto lua_weak_obj(const LuaMadeSimple::Lua& lua) -> int
+    {
+        auto bytes = take_bytes(lua);
+        if (bytes.size() != sizeof(FWeakObjectPtr)) lua.throw_error("__weak_obj: a weak pointer is 8 bytes");
+        FWeakObjectPtr weak{};
+        std::memcpy(static_cast<void*>(&weak), bytes.data(), sizeof weak);
+        UObject* obj = weak.Get();
+        if (!obj)
+        {
+            lua.set_nil();
+            return 1;
+        }
         LuaType::auto_construct_object(lua, obj);
         return 1;
     }
@@ -1088,6 +1531,23 @@ namespace
         auto* main = lua_tothread(L, -1);
         lua_pop(L, 1);
         return main;
+    }
+
+    // UE4SS starts the Lua mods on its own thread, about a second after the first
+    // map loads, while the game thread runs on. A hook calling into a mod's Lua
+    // state in that time runs it on two threads at once, which crashes the game,
+    // so the listeners of a state still running its main.lua are skipped, and
+    // omegga's messages wait. UE4SS calls on_update from that same thread once
+    // every mod has started, which ends the window.
+    std::mutex g_starting_mutex;
+    std::unordered_set<lua_State*> g_starting;
+    std::atomic<bool> g_any_starting{false};
+
+    auto still_starting(lua_State* main) -> bool
+    {
+        if (!g_any_starting.load(std::memory_order_acquire)) return false;
+        std::lock_guard lock{g_starting_mutex};
+        return g_starting.contains(main);
     }
 
     auto release(const Listener& l) -> void
@@ -1233,6 +1693,7 @@ namespace
         }
         for (auto& l : listeners)
         {
+            if (still_starting(l.main)) continue;
             lua_State* T = l.thread;
             lua_settop(T, 0);
             lua_rawgeti(T, LUA_REGISTRYINDEX, l.fn_ref);
@@ -1250,18 +1711,25 @@ namespace
     // its element stride (+0xFFF0) and a reciprocal for dividing by it (+0xFFF8), and
     // a bitmap at storage + 0xC0 marks pages in use. The storage global is found in
     // the code of BRLuauComponentLibrary:GetType, which reads it with
-    //   lea rsi, [rip + storage]; mov rdx, [rsi + rdx*8 + 0xC0]
+    //   lea rsi, [rip + storage]; mov rdx, [rsi + rdx*8 + 0xC0]     (Linux)
+    //   lea r8, [rip + storage]; mov rcx, [r8 + rcx*8 + 0xC0]       (Windows)
     // so no build-specific address is baked in.
+#ifdef _WIN32
+    constexpr uint8_t STORAGE_LEA[] = {0x4c, 0x8d, 0x05};
+    constexpr uint8_t STORAGE_LOAD[] = {0x49, 0x8b, 0x8c, 0xc8, 0xc0, 0x00, 0x00, 0x00};
+#else
+    constexpr uint8_t STORAGE_LEA[] = {0x48, 0x8d, 0x35};
+    constexpr uint8_t STORAGE_LOAD[] = {0x48, 0x8b, 0x94, 0xd6, 0xc0, 0x00, 0x00, 0x00};
+#endif
     auto component_storage() -> uint8_t*
     {
         static uint8_t* storage = [] {
             auto* fn = find_function("/Script/Brickadia.BRLuauComponentLibrary:GetType");
             if (!fn) return static_cast<uint8_t*>(nullptr);
             auto* code = reinterpret_cast<const uint8_t*>(fn->GetFunc());
-            static constexpr uint8_t load[] = {0x48, 0x8b, 0x94, 0xd6, 0xc0, 0x00, 0x00, 0x00};
             for (size_t i = 0; code && i < 0x400; ++i)
             {
-                if (code[i] == 0x48 && code[i + 1] == 0x8d && code[i + 2] == 0x35 && std::memcmp(code + i + 7, load, sizeof(load)) == 0)
+                if (std::memcmp(code + i, STORAGE_LEA, sizeof(STORAGE_LEA)) == 0 && std::memcmp(code + i + 7, STORAGE_LOAD, sizeof(STORAGE_LOAD)) == 0)
                 {
                     int32_t disp;
                     std::memcpy(&disp, code + i + 3, 4);
@@ -1297,6 +1765,114 @@ namespace
         return base + offset;
     }
 
+    // A component type object keeps its wire ports in two dense compact maps of
+    // { FName, descriptor }: inputs (BCSWireInputDescriptor) and outputs
+    // (BCSWirePortDescriptor). Their offsets in the type object are read from
+    // BRRegistry::IsComponentWirePortRefValid(PortRef, bAsOutput), which resolves
+    // the ref's component inline (through the component storage) to its type
+    // object and looks the port name up in one map or the other:
+    //   test <bAsOutput>, <bAsOutput>; je L; add type, OUTPUTS; ... call find
+    //   L: add type, INPUTS; ... call find
+    // Its UFunction's thunk calls it and stores the bool result straight after
+    // the call (mov byte [reg], al).
+    struct PortMaps
+    {
+        uint32_t inputs;
+        uint32_t outputs;
+    };
+
+    auto find_port_maps_uncached() -> std::optional<PortMaps>
+    {
+        auto* fn = find_function("/Script/Brickadia.BRRegistry:IsComponentWirePortRefValid");
+        auto* storage = component_storage();
+        if (!fn || !fn->GetFunc() || !storage) return std::nullopt;
+        auto thunk = decode_function(reinterpret_cast<uintptr_t>(fn->GetFunc()), 0x400);
+        uintptr_t impl = 0;
+        for (size_t i = 0; i + 1 < thunk.size() && !impl; ++i)
+        {
+            const auto& next = thunk[i + 1];
+            if (thunk[i].insn.mnemonic == ZYDIS_MNEMONIC_CALL && thunk[i].is_imm(0) && next.insn.mnemonic == ZYDIS_MNEMONIC_MOV &&
+                next.is_mem(0) && next.ops[0].size == 8 && next.is_reg(1) && next.ops[1].reg.value == ZYDIS_REGISTER_AL)
+            {
+                impl = thunk[i].target(0);
+            }
+        }
+        auto [text, size] = executable_code();
+        if (impl < reinterpret_cast<uintptr_t>(text) || impl >= reinterpret_cast<uintptr_t>(text) + size) return std::nullopt;
+        auto code = decode_function(impl, 0x400);
+#ifdef _WIN32
+        constexpr ZydisRegister ARG0 = ZYDIS_REGISTER_RCX, AS_OUTPUT = ZYDIS_REGISTER_R8;
+#else
+        constexpr ZydisRegister ARG0 = ZYDIS_REGISTER_RDI, AS_OUTPUT = ZYDIS_REGISTER_RDX;
+#endif
+        bool uses_storage = false;
+        size_t branch = 0;
+        for (size_t i = 0; i < code.size(); ++i)
+        {
+            const auto& c = code[i];
+            for (int o = 0; o < c.insn.operand_count_visible; ++o)
+            {
+                if (c.is_mem(o) && c.target(o) == reinterpret_cast<uintptr_t>(storage)) uses_storage = true;
+            }
+            if (!branch && c.insn.mnemonic == ZYDIS_MNEMONIC_TEST && c.is_reg(0) && c.is_reg(1) && c.ops[0].size == 8 &&
+                c.ops[0].reg.value == c.ops[1].reg.value && c.reg(0) == AS_OUTPUT && i + 1 < code.size() &&
+                (code[i + 1].insn.mnemonic == ZYDIS_MNEMONIC_JZ || code[i + 1].insn.mnemonic == ZYDIS_MNEMONIC_JNZ) && code[i + 1].is_imm(0))
+            {
+                branch = i + 1;
+            }
+        }
+        if (!uses_storage || !branch) return std::nullopt;
+        // from instruction `from`, the first add of a constant to a 64-bit register,
+        // which must then become the first argument of the next call: the map's offset
+        auto map_offset = [&](size_t from) -> std::optional<uint32_t> {
+            for (size_t i = from; i < code.size() && i < from + 8; ++i)
+            {
+                const auto& c = code[i];
+                if (c.insn.mnemonic != ZYDIS_MNEMONIC_ADD || !c.is_reg(0) || c.ops[0].size != 64 || !c.is_imm(1)) continue;
+                auto value = c.ops[1].imm.value.u;
+                if (value == 0 || value >= 0x1000 || value % 8 != 0) return std::nullopt;
+                auto type = c.reg(0);
+                for (size_t j = i + 1; j < code.size() && j < i + 12; ++j)
+                {
+                    const auto& a = code[j];
+                    if (a.insn.mnemonic == ZYDIS_MNEMONIC_MOV && a.is_reg(0) && a.reg(0) == ARG0 && a.is_reg(1) && a.reg(1) == type)
+                    {
+                        return static_cast<uint32_t>(value);
+                    }
+                }
+                return std::nullopt;
+            }
+            return std::nullopt;
+        };
+        auto target = code[branch].target(0);
+        size_t taken = 0;
+        while (taken < code.size() && reinterpret_cast<uintptr_t>(code[taken].at) != target) ++taken;
+        if (taken >= code.size()) return std::nullopt;
+        auto falls = map_offset(branch + 1), jumps = map_offset(taken);
+        if (!falls || !jumps || *falls == *jumps) return std::nullopt;
+        // a je skips to the bAsOutput == false path: the inputs
+        bool jz = code[branch].insn.mnemonic == ZYDIS_MNEMONIC_JZ;
+        return PortMaps{jz ? *jumps : *falls, jz ? *falls : *jumps};
+    }
+
+    auto find_port_maps() -> const PortMaps*
+    {
+        static std::optional<PortMaps> maps;
+        if (!maps) maps = find_port_maps_uncached();
+        return maps ? &*maps : nullptr;
+    }
+
+    // __port_maps() -> inputs, outputs: the offsets of a component type object's
+    // input and output port maps
+    auto lua_port_maps(const LuaMadeSimple::Lua& lua) -> int
+    {
+        auto* maps = find_port_maps();
+        if (!maps) lua.throw_error("__port_maps: BRRegistry::IsComponentWirePortRefValid isn't the shape this bridge knows");
+        lua.set_integer(maps->inputs);
+        lua.set_integer(maps->outputs);
+        return 2;
+    }
+
     auto lua_component_data(const LuaMadeSimple::Lua& lua) -> int
     {
         auto handle = take_bytes(lua);
@@ -1313,7 +1889,7 @@ namespace
     // game thread, every engine tick
     auto dispatch() -> void
     {
-        if (!g_server) return;
+        if (!g_server || g_any_starting.load(std::memory_order_acquire)) return;
         for (auto& message : g_server->take())
         {
             std::vector<std::pair<std::string, Listener>> targets;
@@ -1364,6 +1940,7 @@ namespace
         auto size = static_cast<size_t>(function->GetParmsSize());
         for (auto& l : listeners)
         {
+            if (still_starting(l.main)) continue;
             lua_State* T = l.thread;
             lua_settop(T, 0);
             lua_rawgeti(T, LUA_REGISTRYINDEX, l.fn_ref);
@@ -1430,6 +2007,7 @@ namespace
             listener = it->second.listener;
             size = it->second.parms_size;
         }
+        if (still_starting(listener.main)) return true;
         lua_State* T = listener.thread;
         lua_settop(T, 0);
         lua_rawgeti(T, LUA_REGISTRYINDEX, listener.fn_ref);
@@ -1468,6 +2046,7 @@ namespace
         auto size = static_cast<size_t>(function->GetParmsSize());
         for (auto& l : listeners)
         {
+            if (still_starting(l.main)) continue;
             lua_State* T = l.thread;
             lua_settop(T, 0);
             lua_rawgeti(T, LUA_REGISTRYINDEX, l.fn_ref);
@@ -1623,6 +2202,477 @@ namespace
         return 0;
     }
 
+    // ---- natives for the game's own Luau (luau.hpp, docs/luau.md) ----
+    // A Lua mod exposes a function with __luau_native(name, fn); the game's Luau
+    // calls it as UE4SS.call(name, ...), through the C function the runtime
+    // (luau_runtime.hpp) was handed. fn gets the arguments as JSON and returns the
+    // reply as JSON (BR.luau.native does both ends).
+    //
+    // Every world's mods can reach UE4SS.call, and a world can bring mods from
+    // anyone, so a native needs the server owner's say before it is callable:
+    //
+    // - a mod an omegga plugin ships exposes <plugin>:<name>, callable as soon as
+    //   the plugin is installed (installing it is the owner's say). The plugin
+    //   writes $OMEGGA_UE4SS_DIR/luau-plugin-mods.txt, one "<ModName>\t<plugin>"
+    //   a line; the namespace comes from there, so a mod can't pick another
+    //   plugin's.
+    // - any other mod (the owner's own, in data/Mods) exposes a bare name,
+    //   callable only when the owner lists it in the ue4ss plugin's luau-natives
+    //   setting. The plugin writes the list to $OMEGGA_UE4SS_DIR/luau-natives.txt,
+    //   one name a line.
+    //
+    // Both files are read again when they change. With nothing callable, the
+    // UE4SS table is not added to the game's Luau at all.
+    std::mutex g_natives_mutex;
+    std::map<std::string, Listener> g_natives; // by full name
+    std::set<std::string> g_luau_allowed;    // guarded by g_natives_mutex
+    std::set<std::string> g_unlisted_logged; // guarded by g_natives_mutex
+    std::map<lua_State*, std::string> g_mod_names;       // a mod's main thread -> its name; guarded by g_natives_mutex
+    std::map<std::string, std::string> g_plugin_of_mod;  // mod name -> the plugin that ships it; guarded by g_natives_mutex
+    // the game's Luau is not looked for until a Lua mod uses BR.luau: eval or
+    // status, or a native that is on the list
+    std::atomic<bool> g_luau_wanted{false};
+    std::atomic<bool> g_natives_wanted{false};
+    // the world object the attached state belongs to (watch_luau)
+    FWeakObjectPtr g_script_subsystem;
+    // whether the runtime (the UE4SS table) is in the attached state
+    bool g_runtime_installed = false;
+
+    auto ue4ss_file(const char* name) -> std::filesystem::path
+    {
+#ifdef _WIN32
+        const wchar_t* dir = _wgetenv(L"OMEGGA_UE4SS_DIR");
+#else
+        const char* dir = std::getenv("OMEGGA_UE4SS_DIR");
+#endif
+        if (!dir || !*dir) return {};
+        return std::filesystem::path{dir} / name;
+    }
+
+    // A file the plugin writes, read again only when its time changed.
+    struct WatchedFile
+    {
+        std::filesystem::path path;
+        std::optional<std::filesystem::file_time_type> seen{};
+        bool loaded = false;
+
+        // its lines when it changed since the last call (none for a missing file)
+        auto changed(std::vector<std::string>& lines) -> bool
+        {
+            std::error_code ec;
+            std::optional<std::filesystem::file_time_type> mtime;
+            if (!path.empty())
+                if (auto t = std::filesystem::last_write_time(path, ec); !ec) mtime = t;
+            if (loaded && mtime == seen) return false;
+            loaded = true;
+            seen = mtime;
+            lines.clear();
+            if (mtime)
+            {
+                std::ifstream in{path};
+                for (std::string line; std::getline(in, line);) lines.push_back(std::move(line));
+            }
+            return true;
+        }
+    };
+
+    auto trimmed(std::string_view s) -> std::string_view
+    {
+        constexpr std::string_view space = " \t\r\n";
+        auto start = s.find_first_not_of(space);
+        if (start == std::string_view::npos) return {};
+        return s.substr(start, s.find_last_not_of(space) - start + 1);
+    }
+
+    // a plugin's natives are namespaced and need no listing (g_natives_mutex held)
+    auto callable(const std::string& full_name) -> bool
+    {
+        return full_name.find(':') != std::string::npos || g_luau_allowed.contains(full_name);
+    }
+
+    // whether the game's Luau gets the UE4SS table (g_natives_mutex held)
+    auto any_callable() -> bool
+    {
+        return !g_luau_allowed.empty() ||
+               std::any_of(g_natives.begin(), g_natives.end(), [](const auto& entry) { return entry.first.find(':') != std::string::npos; });
+    }
+
+    auto log_unlisted(const std::string& name) -> void
+    {
+        if (!g_unlisted_logged.insert(name).second) return;
+        Output::send<LogLevel::Warning>(
+                STR("[BrickadiaBridge] a Lua mod exposes the UE4SS native {}, but the game's Luau can't call it: it isn't in the ue4ss plugin's luau-natives setting\n"),
+                ensure_str(name));
+    }
+
+    // Reads the list again when the file changed (game thread).
+    auto reload_allowed() -> void
+    {
+        static WatchedFile file{ue4ss_file("luau-natives.txt")};
+        std::vector<std::string> lines;
+        if (!file.changed(lines)) return;
+        std::set<std::string> names;
+        for (const auto& line : lines)
+            if (auto name = trimmed(line); !name.empty()) names.emplace(name);
+        std::lock_guard lock{g_natives_mutex};
+        if (names == g_luau_allowed) return;
+        g_luau_allowed = std::move(names);
+        g_unlisted_logged.clear();
+        std::string list;
+        for (const auto& name : g_luau_allowed) list += (list.empty() ? "" : ", ") + name;
+        Output::send(STR("[BrickadiaBridge] UE4SS natives the game's Luau may call: {}\n"), ensure_str(list.empty() ? std::string{"none"} : list));
+        for (const auto& entry : g_natives)
+            if (!callable(entry.first)) log_unlisted(entry.first);
+    }
+
+    // Reads the mod -> plugin map again when the file changed. A native keeps the
+    // name it was exposed under; a change applies to the next one.
+    auto reload_plugin_mods() -> void
+    {
+        static WatchedFile file{ue4ss_file("luau-plugin-mods.txt")};
+        std::vector<std::string> lines;
+        if (!file.changed(lines)) return;
+        std::map<std::string, std::string> map;
+        for (const auto& line : lines)
+        {
+            auto tab = line.find('\t');
+            if (tab == std::string::npos) continue;
+            auto mod = trimmed(std::string_view{line}.substr(0, tab));
+            auto plugin = trimmed(std::string_view{line}.substr(tab + 1));
+            if (mod.empty() || plugin.empty() || plugin.find(':') != std::string_view::npos) continue;
+            map.emplace(mod, plugin);
+        }
+        std::lock_guard lock{g_natives_mutex};
+        g_plugin_of_mod = std::move(map);
+    }
+
+    auto json_quote(std::string_view s) -> std::string
+    {
+        std::string out = "\"";
+        for (unsigned char c : s)
+        {
+            if (c == '"' || c == '\\')
+            {
+                out += '\\';
+                out += static_cast<char>(c);
+            }
+            else if (c < 0x20)
+            {
+                char esc[8];
+                std::snprintf(esc, sizeof esc, "\\u%04x", c);
+                out += esc;
+            }
+            else
+            {
+                out += static_cast<char>(c);
+            }
+        }
+        return out + "\"";
+    }
+
+    auto native_error(std::string_view message) -> std::string
+    {
+        return R"({"ok":false,"error":)" + json_quote(message) + "}";
+    }
+
+    // Runs on the game thread, inside whatever game Luau called UE4SS.call.
+    auto serve_native(std::string_view name, std::string_view payload) -> std::string
+    {
+        Listener l{};
+        {
+            std::lock_guard lock{g_natives_mutex};
+            if (name.empty())
+            {
+                std::string names = "[";
+                for (const auto& entry : g_natives)
+                    if (callable(entry.first)) names += (names.size() > 1 ? "," : "") + json_quote(entry.first);
+                return R"({"ok":true,"n":1,"values":{"1":)" + names + "]}}";
+            }
+            // a name that isn't listed reads the same as one nobody exposed
+            auto it = g_natives.find(std::string{name});
+            if (it == g_natives.end() || !callable(it->first)) return native_error("no UE4SS native " + std::string{name});
+            l = it->second;
+        }
+        if (still_starting(l.main)) return native_error("the Lua mod exposing " + std::string{name} + " is still starting");
+        lua_State* T = l.thread;
+        // the thread may be inside an outer call already (a native that runs game
+        // Luau that calls a native again), so its stack is kept, not cleared
+        int top = lua_gettop(T);
+        lua_rawgeti(T, LUA_REGISTRYINDEX, l.fn_ref);
+        lua_pushlstring(T, payload.data(), payload.size());
+        std::string reply;
+        if (guarded_pcall(T, 1, 1) != LUA_OK)
+        {
+            const char* message = lua_tostring(T, -1);
+            reply = native_error(message ? message : "error");
+        }
+        else
+        {
+            size_t len = 0;
+            const char* text = lua_tolstring(T, -1, &len);
+            reply = text ? std::string{text, len} : native_error(std::string{name} + " returned no reply");
+        }
+        lua_settop(T, top);
+        return reply;
+    }
+
+    // the name a native of the mod whose main thread is `main` is exposed under:
+    // <plugin>:<name> in a mod a plugin ships, else the bare name
+    auto full_native_name(lua_State* main, std::string_view name) -> std::string
+    {
+        reload_plugin_mods();
+        std::lock_guard lock{g_natives_mutex};
+        if (auto mod = g_mod_names.find(main); mod != g_mod_names.end())
+            if (auto plugin = g_plugin_of_mod.find(mod->second); plugin != g_plugin_of_mod.end()) return plugin->second + ":" + std::string{name};
+        return std::string{name};
+    }
+
+    // __luau_native(name, fn) -> full name: fn(payload) -> reply, or nil to take name away
+    auto lua_luau_native(const LuaMadeSimple::Lua& lua) -> int
+    {
+        lua_State* L = lua.get_lua_state();
+        // every check before anything that needs freeing: luaL_error doesn't unwind
+        size_t len = 0;
+        const char* text = luaL_checklstring(L, 1, &len);
+        if (len == 0) luaL_error(L, "__luau_native: the name is empty");
+        if (std::memchr(text, ':', len)) luaL_error(L, "__luau_native: %s: a name can't hold ':' (a plugin's natives get the plugin's name in front)", text);
+        bool remove = lua_isnoneornil(L, 2);
+        if (!remove) luaL_checktype(L, 2, LUA_TFUNCTION);
+        std::string full = full_native_name(main_thread(L), std::string_view{text, len});
+        if (remove)
+        {
+            std::lock_guard lock{g_natives_mutex};
+            if (auto it = g_natives.find(full); it != g_natives.end())
+            {
+                release(it->second);
+                g_natives.erase(it);
+            }
+        }
+        else
+        {
+            Listener listener = make_listener(lua, 2);
+            g_natives_wanted.store(true, std::memory_order_relaxed);
+            reload_allowed();
+            std::lock_guard lock{g_natives_mutex};
+            if (!callable(full)) log_unlisted(full);
+            if (auto it = g_natives.find(full); it != g_natives.end())
+            {
+                release(it->second);
+                it->second = listener;
+            }
+            else
+            {
+                g_natives.emplace(full, listener);
+            }
+        }
+        lua_settop(L, 0);
+        lua_pushlstring(L, full.data(), full.size());
+        return 1;
+    }
+
+    std::string g_luau_error; // why the last attach failed, until one works
+
+    // __luau_status() -> { attached, installed, state, installs, error, allowed = { name, ... },
+    //                      callable = { full name, ... }, functions = { name = offset } }
+    auto lua_luau_status(const LuaMadeSimple::Lua& lua) -> int
+    {
+        lua_State* L = lua.get_lua_state();
+        g_luau_wanted.store(true, std::memory_order_relaxed);
+        reload_allowed();
+        lua_settop(L, 0);
+        lua_createtable(L, 0, 8);
+        lua_pushboolean(L, omegga_luau::state() != 0);
+        lua_setfield(L, -2, "attached");
+        lua_pushboolean(L, omegga_luau::state() != 0 && g_runtime_installed);
+        lua_setfield(L, -2, "installed");
+        {
+            std::lock_guard lock{g_natives_mutex};
+            lua_createtable(L, static_cast<int>(g_luau_allowed.size()), 0);
+            int i = 0;
+            for (const auto& name : g_luau_allowed)
+            {
+                lua_pushlstring(L, name.data(), name.size());
+                lua_rawseti(L, -2, ++i);
+            }
+        }
+        lua_setfield(L, -2, "allowed");
+        {
+            std::lock_guard lock{g_natives_mutex};
+            lua_createtable(L, static_cast<int>(g_natives.size()), 0);
+            int i = 0;
+            for (const auto& entry : g_natives)
+            {
+                if (!callable(entry.first)) continue;
+                lua_pushlstring(L, entry.first.data(), entry.first.size());
+                lua_rawseti(L, -2, ++i);
+            }
+        }
+        lua_setfield(L, -2, "callable");
+        lua_pushinteger(L, static_cast<lua_Integer>(omegga_luau::state()));
+        lua_setfield(L, -2, "state");
+        lua_pushinteger(L, omegga_luau::installs());
+        lua_setfield(L, -2, "installs");
+        if (!g_luau_error.empty())
+        {
+            lua_pushlstring(L, g_luau_error.data(), g_luau_error.size());
+            lua_setfield(L, -2, "error");
+        }
+        lua_createtable(L, 0, static_cast<int>(omegga_luau::found().size()));
+        for (const auto& [name, offset] : omegga_luau::found())
+        {
+            lua_pushinteger(L, static_cast<lua_Integer>(offset));
+            lua_setfield(L, -2, name.c_str());
+        }
+        lua_setfield(L, -2, "functions");
+        return 1;
+    }
+
+    // Each world has its own Luau state behind its script subsystem; a world load
+    // replaces both. Every 30 ticks the attached state is checked, and when it is
+    // gone the subsystem is looked up again (a search of every object, so at most
+    // every 300 ticks while there is none) and the runtime installed in the new one.
+    uint64_t g_luau_ticks = 0;
+    uint64_t g_subsystem_searched_at = 0;
+
+    auto find_script_subsystem() -> UObject*
+    {
+        // the second name is the one older builds used
+        for (const auto* name : {STR("BRScriptSubsystem"), STR("BRLuauReplSubsystem")})
+        {
+            UObject* found = UObjectGlobals::FindFirstOf(name);
+            if (found && !found->HasAnyFlags(RF_ClassDefaultObject)) return found;
+        }
+        return nullptr;
+    }
+
+    auto luau_failed(std::string why) -> void
+    {
+        if (why != g_luau_error) Output::send<LogLevel::Warning>(STR("[BrickadiaBridge] the game's Luau: {}\n"), ensure_str(why));
+        g_luau_error = std::move(why);
+    }
+
+    // whether the game's Luau should get the UE4SS table
+    auto natives_callable() -> bool
+    {
+        if (!g_natives_wanted.load(std::memory_order_relaxed)) return false;
+        std::lock_guard lock{g_natives_mutex};
+        return any_callable();
+    }
+
+    // Attaches to the current world's state, installing the runtime when
+    // `natives`. Without a live subsystem it searches for one, at most every 300
+    // ticks unless `search_now`.
+    auto attach_luau(bool natives, bool search_now) -> void
+    {
+        omegga_luau::detach();
+        g_runtime_installed = false;
+        UObject* subsystem = g_script_subsystem.Get();
+        if (!subsystem)
+        {
+            if (!search_now && g_subsystem_searched_at && g_luau_ticks - g_subsystem_searched_at < 300) return;
+            g_subsystem_searched_at = g_luau_ticks;
+            subsystem = find_script_subsystem();
+            if (!subsystem) return luau_failed("no script subsystem (no world loaded yet?)");
+            g_script_subsystem = FWeakObjectPtr{subsystem};
+        }
+        bool installed = false;
+        std::string why;
+        if (!omegga_luau::attach(reinterpret_cast<uintptr_t>(subsystem), natives ? std::string_view{omegga_luau::RUNTIME} : std::string_view{},
+                                 serve_native, installed, why))
+        {
+            luau_failed(std::move(why));
+            // a subsystem whose state is gone (its world is unloading) is dropped,
+            // so the next search finds the new world's
+            g_script_subsystem = FWeakObjectPtr{};
+            return;
+        }
+        g_luau_error.clear();
+        g_runtime_installed = installed;
+        if (installed) Output::send(STR("[BrickadiaBridge] UE4SS natives installed in the game's Luau ({})\n"), omegga_luau::installs());
+    }
+
+    auto watch_luau() -> void
+    {
+        bool eval_wanted = g_luau_wanted.load(std::memory_order_relaxed);
+        if ((!eval_wanted && !g_natives_wanted.load(std::memory_order_relaxed)) || omegga_luau::gave_up()) return;
+        if (++g_luau_ticks % 30 != 0) return;
+        reload_allowed();
+        bool natives = natives_callable();
+        if (!natives && !eval_wanted) return;
+        UObject* subsystem = g_script_subsystem.Get();
+        if (subsystem && omegga_luau::still_attached(reinterpret_cast<uintptr_t>(subsystem)))
+        {
+            // attached for eval only, and a native has become callable since: attach
+            // again to install the runtime
+            if (!natives) return;
+            // a new state can take the old one's address, and then only the
+            // missing UE4SS global tells them apart
+            if (g_runtime_installed)
+            {
+                if (omegga_luau::runtime_present()) return;
+                Output::send(STR("[BrickadiaBridge] the UE4SS table is gone from the game's Luau; installing it again\n"));
+            }
+        }
+        attach_luau(natives, false);
+    }
+
+    // __luau_eval(code) -> ok, text: runs code from the server's own Lua mods (never
+    // from players) as a function body in the world's Luau
+    auto lua_luau_eval(const LuaMadeSimple::Lua& lua) -> int
+    {
+        lua_State* L = lua.get_lua_state();
+        size_t len = 0;
+        const char* text = luaL_checklstring(L, 1, &len);
+        std::string code{text, len};
+        g_luau_wanted.store(true, std::memory_order_relaxed);
+        std::string out;
+        // a world load frees the old state before the next check notices, so the
+        // state is checked against its live subsystem first, and a new one is
+        // attached on the spot
+        UObject* subsystem = g_script_subsystem.Get();
+        if (!omegga_luau::gave_up() && (!subsystem || !omegga_luau::still_attached(reinterpret_cast<uintptr_t>(subsystem))))
+            attach_luau(natives_callable(), true);
+        bool ok = omegga_luau::eval(code, out);
+        lua_settop(L, 0);
+        lua_pushboolean(L, ok);
+        lua_pushlstring(L, out.data(), out.size());
+        return 2;
+    }
+
+    // Looks up every game function the bridge finds by its code, so the log says at
+    // startup which helpers work on this build instead of the first call failing.
+    auto report_game_functions() -> void
+    {
+        auto hex = [](uintptr_t address) {
+            char digits[17];
+            auto end = std::to_chars(digits, digits + sizeof(digits), address, 16).ptr;
+            return "0x" + std::string{digits, end};
+        };
+        const Dispatcher* parts = find_dispatcher_parts();
+        const std::pair<const char*, std::string> found[] = {
+                {"custom event dispatcher", find_dispatcher() ? hex(find_dispatcher()) : ""},
+                {"custom event receivers", parts ? "enqueue " + hex(parts->enqueue) + ", types " + hex(parts->types) + ", registry +" +
+                                                           hex(parts->receivers_offset) + " +" + hex(parts->state_offset) + " +" +
+                                                           hex(parts->ready_offset)
+                                                 : ""},
+                {"transaction get-or-create", find_tx_get() ? hex(find_tx_get()) : ""},
+                {"BRPlayerState::HasPermission", find_has_permission() ? hex(find_has_permission()) : ""},
+                {"component storage", component_storage() ? hex(reinterpret_cast<uintptr_t>(component_storage())) : ""},
+                {"component port maps", find_port_maps() ? "type +" + hex(find_port_maps()->inputs) + " (inputs) +" + hex(find_port_maps()->outputs) + " (outputs)" : ""},
+        };
+        for (const auto& [name, where] : found)
+        {
+            if (where.empty())
+            {
+                Output::send<LogLevel::Warning>(STR("[BrickadiaBridge] {} not found in this build\n"), ensure_str(std::string{name}));
+            }
+            else
+            {
+                Output::send(STR("[BrickadiaBridge] {} at {}\n"), ensure_str(std::string{name}), ensure_str(where));
+            }
+        }
+    }
+
     auto register_all(const LuaMadeSimple::Lua& lua) -> void
     {
         lua.register_function("__on_call", lua_on_call);
@@ -1633,10 +2683,12 @@ namespace
         lua.register_function("__delegate_unbind", lua_delegate_unbind);
         lua.register_function("__on_tick", lua_on_tick);
         lua.register_function("__component_data", lua_component_data);
+        lua.register_function("__port_maps", lua_port_maps);
         lua.register_function("__bridge_listen", lua_bridge_listen);
         lua.register_function("__bridge_send", lua_bridge_send);
         lua.register_function("__fname", lua_fname);
         lua.register_function("__peek", lua_peek);
+        lua.register_function("__weak_obj", lua_weak_obj);
         lua.register_function("__alloc", lua_alloc);
         lua.register_function("__free", lua_free);
         lua.register_function("__game_alloc", lua_game_alloc);
@@ -1658,6 +2710,9 @@ namespace
         lua.register_function("__permission_trace_take", lua_permission_trace_take);
         lua.register_function("__addr", lua_addr);
         lua.register_function("__obj", lua_obj);
+        lua.register_function("__luau_native", lua_luau_native);
+        lua.register_function("__luau_eval", lua_luau_eval);
+        lua.register_function("__luau_status", lua_luau_status);
     }
 
     class BrickadiaBridge final : public CppUserModBase
@@ -1679,10 +2734,18 @@ namespace
         auto on_unreal_init() -> void override
         {
             // dispatch() does nothing without a socket; tick listeners run either way
-            Hook::RegisterEngineTickPreCallback([](auto&, UEngine*, float delta, bool) { dispatch(); run_tick_listeners(delta); },
+            Hook::RegisterEngineTickPreCallback([](auto&, UEngine*, float delta, bool) { dispatch(); run_tick_listeners(delta); watch_luau(); },
                                                 {false, false, STR("BrickadiaBridge"), STR("Tick")});
-            const char* path = std::getenv("OMEGGA_UE4SS_SOCKET");
-            if (!path || !*path)
+            report_game_functions();
+#ifdef _WIN32
+            // the pipe name hashes the value's UTF-8 bytes, which getenv's ANSI copy may not keep
+            const wchar_t* wide_path = _wgetenv(L"OMEGGA_UE4SS_SOCKET");
+            const std::string address = wide_path ? to_utf8_string(std::wstring{wide_path}) : std::string{};
+#else
+            const char* raw_path = std::getenv("OMEGGA_UE4SS_SOCKET");
+            const std::string address = raw_path ? raw_path : "";
+#endif
+            if (address.empty())
             {
                 Output::send<LogLevel::Warning>(STR("[BrickadiaBridge] OMEGGA_UE4SS_SOCKET is not set; no omegga connection\n"));
                 return;
@@ -1690,12 +2753,12 @@ namespace
             g_server = std::make_unique<omegga_bridge::SocketServer>([](const std::string& text) {
                 Output::send<LogLevel::Error>(STR("[BrickadiaBridge] {}\n"), ensure_str(text));
             });
-            if (!g_server->start(path))
+            if (!g_server->start(address))
             {
                 g_server.reset();
                 return;
             }
-            Output::send(STR("[BrickadiaBridge] listening on {}\n"), ensure_str(std::string{path}));
+            Output::send(STR("[BrickadiaBridge] listening on {}\n"), ensure_str(g_server->address()));
         }
 
         // a stopped (or reloaded) mod's Lua state goes away, and so must its listeners
@@ -1709,6 +2772,11 @@ namespace
             {
                 std::lock_guard lock{g_listeners_mutex};
                 std::erase_if(g_listeners, [main](const auto& entry) { return entry.second.main == main; });
+            }
+            {
+                std::lock_guard lock{g_natives_mutex};
+                std::erase_if(g_natives, [main](const auto& entry) { return entry.second.main == main; });
+                g_mod_names.erase(main);
             }
             {
                 std::lock_guard lock{g_tick_mutex};
@@ -1747,7 +2815,7 @@ namespace
 
         // Runs for every Lua mod that starts, so any mod (including ones shipped by
         // other omegga plugins) can use the shared omegga.brickadia helpers
-        auto on_lua_start([[maybe_unused]] StringViewType mod_name,
+        auto on_lua_start(StringViewType mod_name,
                           LuaMadeSimple::Lua& lua,
                           LuaMadeSimple::Lua& main_lua,
                           LuaMadeSimple::Lua& async_lua,
@@ -1759,16 +2827,34 @@ namespace
             register_all(main_lua);
             register_all(async_lua);
             if (hook_lua) { register_all(*hook_lua); }
+            auto* main = main_thread(lua.get_lua_state());
+            {
+                // which mod a native comes from decides its name (lua_luau_native)
+                std::lock_guard lock{g_natives_mutex};
+                g_mod_names[main] = to_utf8_string(StringType{mod_name});
+            }
+            std::lock_guard lock{g_starting_mutex};
+            g_starting.insert(main);
+            g_any_starting.store(true, std::memory_order_release);
+        }
+
+        // UE4SS's event loop, which starts once every mod has started
+        auto on_update() -> void override
+        {
+            if (!g_any_starting.load(std::memory_order_acquire)) return;
+            std::lock_guard lock{g_starting_mutex};
+            g_starting.clear();
+            g_any_starting.store(false, std::memory_order_release);
         }
     };
 } // namespace
 
-extern "C" __attribute__((visibility("default"))) CppUserModBase* start_mod()
+extern "C" BRIDGE_EXPORT CppUserModBase* start_mod()
 {
     return new BrickadiaBridge{};
 }
 
-extern "C" __attribute__((visibility("default"))) void uninstall_mod(CppUserModBase* mod)
+extern "C" BRIDGE_EXPORT void uninstall_mod(CppUserModBase* mod)
 {
     delete mod;
 }

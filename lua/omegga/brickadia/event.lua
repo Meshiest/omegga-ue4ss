@@ -55,7 +55,7 @@ end
 -- an entity's id, what a targeted event is routed by and reports as its target
 local function entity_id(entity)
     local id = cdo("BRLuauEntityLibrary"):GetId(entity, BR.world.context())
-    return id and id.ElementID or 0
+    return I.field(id, "ElementID") or 0
 end
 
 local function entity_owner(entity)
@@ -263,7 +263,7 @@ function event.delegate(owner, name, fn)
         local ok, err = pcall(fn, params, layout)
         if not ok then I.report("BR.event.delegate " .. name, err) end
     end)
-    layout = __fn_layout(signature)
+    layout = I.any_case(__fn_layout(signature))
     return function() __delegate_unbind(id) end
 end
 
@@ -658,13 +658,13 @@ local function poll()
         end
         if handlers.equip and #handlers.equip > 0 then
             local ok, cls = pcall(function() return ch:GetItemClass() end)
-            local item = ok and cls and cls:IsValid() and cls:GetFName():ToString() or false
-            if last.item == nil then
-                last.item = item
-            elseif item ~= last.item then
+            local key = ok and cls and cls:IsValid() and __addr(cls) or false
+            if last.item_key == nil then
+                last.item_key, last.item = key, key and I.class_name(cls) or false
+            elseif key ~= last.item_key then
                 local previous = last.item
-                last.item = item
-                dispatch("equip", ps, { character = ch, item = item or nil, previous = previous or nil })
+                last.item_key, last.item = key, key and I.class_name(cls) or false
+                dispatch("equip", ps, { character = ch, item = last.item or nil, previous = previous or nil })
             end
         end
         if handlers.seat and #handlers.seat > 0 then
@@ -717,23 +717,36 @@ end
 -- bindings wait for the timer to find one.
 local delegates = {}
 
+-- The world's game mode. The old world's stays valid until the garbage
+-- collector runs, and FindFirstOf can still find it first.
+local function game_mode()
+    local gm = single("BRGameModeBase")
+    if gm and I.alive(gm) then return gm end
+    for _, g in ipairs(FindAllOf("BRGameModeBase") or {}) do
+        if I.alive(g) then return g end
+    end
+end
+
+-- The address alone doesn't tell game modes apart: the world's game mode can
+-- take the address of the startup map's one, which held the old bindings.
 local function rebind(now)
+    local key = I.object_key(now)
     for _, x in ipairs(delegates) do
-        if x.gm ~= __addr(now) then
+        if x.gm ~= key then
             if x.id then __delegate_unbind(x.id) end
-            x.gm, x.id = __addr(now), (__delegate_bind(now, x.name, x.fn))
+            x.gm, x.id = key, (__delegate_bind(now, x.name, x.fn))
         end
     end
 end
 
 local function bind_delegate(name, fn)
     delegates[#delegates + 1] = { name = name, fn = fn }
-    local gm = single("BRGameModeBase")
+    local gm = game_mode()
     if gm then rebind(gm) end
     if #delegates == 1 then
         BR.timer.every(1, function()
             -- between worlds there is no game mode for a moment
-            local now = single("BRGameModeBase")
+            local now = game_mode()
             if now then rebind(now) end
         end)
     end

@@ -45,6 +45,12 @@ destructor slots). That holds for `UEngine::Tick` (Windows 96 → Linux 97) but 
 `VTableLayout.ini`. Only verified slots are listed, and hooks on unverified slots are off in
 the settings. See [signatures.md](signatures.md#vtable-offsets).
 
+The field classes come from `VTableLayout.ini` instead: the game's `FField` opens with
+`GetFieldClassPrivate` and `GetFieldSize` before its destructor, which UE4SS's built-in layout
+lacks, so without `[FField]`/`[FProperty]` sections in the overlay every field virtual is a slot
+short. The sections follow the Windows PDB's order, which matches Itanium here except for
+overloads (Itanium keeps declaration order, MSVC reverses it), and are checked on start.
+
 ### FProperty layout (data)
 
 Itanium reuses `FField`'s 4 bytes of tail padding, so `FProperty::ArrayDim`/`ElementSize` are
@@ -52,6 +58,17 @@ at `0x2C`/`0x30`, not the Windows `0x30`/`0x34`. With the Windows values every T
 `ElementSize` from padding (0) and repeated its first element. The port applies this shift
 only for engine <= 5.2; `overlay/MemberVariableLayout.ini` sets it for this build. The rest of
 the Windows member layout checked out.
+
+`UClass`'s locks are `UE::FSharedMutex` (4 bytes) in EA4, as on Windows: `AllFunctionsCache` is
+at `0x148`, `Interfaces` at `0x158`. With the older 8-byte locks, UE4SS read a function lookup
+table from the wrong place and failed lookups with "ArrayNum exceeds ArrayMax" (bot spawn among
+them).
+
+`UWorld` is the Windows layout up to `PendingVisibilityLock`, a `UE::FPlatformRWLock`: 8 bytes on
+Windows (an SRW lock), 56 on Linux (`pthread_rwlock_t`), so every member after it is `0x30` higher
+(`AuthorityGameMode` at `0x1D8`, `TimeSeconds` at `0x7A0`). Both overlays' `UWorld` sections were
+measured on the running servers, against the reflected property offsets and live values (the
+time counters, the URL's port, the subsystem collection).
 
 ### Allocators (bridge native mod)
 

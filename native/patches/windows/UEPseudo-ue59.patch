@@ -1,0 +1,29 @@
+diff --git a/src/VersionedContainer/Container.cpp b/src/VersionedContainer/Container.cpp
+index a509567..0ad40d0 100644
+--- a/src/VersionedContainer/Container.cpp
++++ b/src/VersionedContainer/Container.cpp
+@@ -194,8 +194,10 @@ namespace RC::Unreal
+             UnrealObjectVC = std::make_unique<UObject425>();
+             UnrealVirtualVC = std::make_unique<UnrealVirtual507>();
+         }
+-        else if (Version::IsEqual(5, 8))
++        else if (Version::IsEqual(5, 8) || Version::IsEqual(5, 9))
+         {
++            // No 5.9 layout dump exists yet, so 5.9 starts from the 5.8 defaults. Games override
++            // whatever moved through MemberVariableLayout.ini and VTableLayout.ini.
+             UnrealObjectVC = std::make_unique<UObject425>();
+             UnrealVirtualVC = std::make_unique<UnrealVirtual508>();
+         }
+diff --git a/xmake.lua b/xmake.lua
+index f1ec37b..4a1ee30 100644
+--- a/xmake.lua
++++ b/xmake.lua
+@@ -2,7 +2,7 @@ local projectName = "Unreal"
+ 
+ target(projectName)
+     set_kind("static")
+-    set_languages("cxx20")
++    set_languages("cxx23") -- matches cxx_std_23 in CMakeLists.txt
+     set_exceptions("cxx")
+     add_rules("ue4ss.dependency")
+ 

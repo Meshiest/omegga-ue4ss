@@ -23,19 +23,22 @@ local shared = _G.BR_PICKUP
 
 local function valid(o) return o ~= nil and o:IsValid() end
 
--- pickup class for an item class name ("Weapon_Pistol_C"), from the pickup
--- classes' defaults
+-- pickup class for an item's name (I.class_name: "base:weapons/pistol", or a
+-- class name for Blueprint items), from the pickup classes' defaults: EA4's
+-- content pickups and any Blueprint ones
 local by_item
 local function item_pickups()
     if by_item then return by_item end
     by_item = {}
+    local function add(o)
+        local cdo = o:GetCDO()
+        local item = cdo and cdo.ItemClass
+        if valid(item) then by_item[I.class_name(item)] = by_item[I.class_name(item)] or o end
+    end
+    for _, o in pairs(I.content_list("Pickups")) do add(o) end
     local base = StaticFindObject(SCRIPT .. "BRItemPickupBase")
     ForEachUObject(function(o)
-        if o:GetClass():GetFName():ToString() == "BlueprintGeneratedClass" and o:IsChildOf(base) then
-            local cdo = o:GetCDO()
-            local item = cdo and cdo.ItemClass
-            if valid(item) then by_item[item:GetFName():ToString()] = o end
-        end
+        if o:GetClass():GetFName():ToString() == "BlueprintGeneratedClass" and o:IsChildOf(base) then add(o) end
     end)
     return by_item
 end
@@ -45,11 +48,16 @@ local function find_class(name)
     if valid(c) then return c end
 end
 
---- The pickup class for `what`: a pickup class name ("BP_Pickup_Ammo_Light",
---- "BP_ItemPickup_Pistol"), a short name ("Pistol", "Ammo_Light",
---- "Health_Small"), an item class name ("Weapon_Pistol"), or a class.
+--- The pickup class for `what`: a pickup's content ID ("base:pickups/pistol",
+--- "base:pickups/ammo_light"), an item's ("base:weapons/pistol"), a short or
+--- older name ("Pistol", "Ammo_Light", "Health_Small", "BP_ItemPickup_Pistol",
+--- "Weapon_Pistol"), or a class.
 function pickup.class(what)
     if type(what) ~= "string" then return what end
+    local content = I.content("Pickups", "pickups", what)
+    if content then return content end
+    local item = I.content("Items", "weapons", what)
+    if item and item_pickups()[I.class_name(item)] then return item_pickups()[I.class_name(item)] end
     if what:sub(1, 1) == "/" then
         local c = StaticFindObject(what)
         return valid(c) and c or nil
@@ -95,7 +103,7 @@ function shared.run(self, params)
     -- what the attempt changes tells whether it worked: a pickup that turns
     -- itself off, or one more of its item in the inventory
     local item = self.ItemClass
-    local item_name = valid(item) and item:GetFName():ToString() or nil
+    local item_name = valid(item) and I.class_name(item) or nil
     shared.pending[__addr(self)] = { ps = ps, ch = ch, item = item_name, enabled = self:IsPickupEnabled(),
         count = item_name and count_of(ch, item_name) or 0 }
     return nil
@@ -127,7 +135,7 @@ local OVERLAP = "/Script/Brickadia.BRPickupBase:HandleComponentOverlap"
 
 function shared.run_overlap(self, params)
     if #shared.gates == 0 then return nil end
-    local at = __fn_layout(OVERLAP).OtherActor.offset
+    local at = I.layout(OVERLAP).OtherActor.offset
     local ps = player_of(string.unpack("<I8", params, at + 1))
     if not ps then return nil end
     for _, gate in ipairs(shared.gates) do
@@ -168,7 +176,7 @@ function pickup.gate(fn)
 end
 
 --- Call fn(player, pickup, item) whenever someone takes a pickup; item is the
---- item class name ("Weapon_Pistol_C"), or nil for ammo and health. Returns a
+--- item's content ID ("base:weapons/pistol"), or nil for ammo and health. Returns a
 --- function that stops it.
 function pickup.on(fn)
     hook()
@@ -188,7 +196,9 @@ local function apply(p, opts)
     if opts.projectile_scale then p.ProjectileScaleMultiplier = opts.projectile_scale end
     if opts.projectile then
         local c = opts.projectile
-        if type(c) == "string" then c = assert(find_class(c:find("_C$") and c or (c .. "_C")), "no projectile class " .. c) end
+        if type(c) == "string" then
+            c = assert(I.content("Projectiles", "projectiles", c) or find_class(c:find("_C$") and c or (c .. "_C")), "no projectile class " .. c)
+        end
         p.ProjectileOverride = c
     end
     if opts.colors then
@@ -229,7 +239,8 @@ function pickup.drop(ps, slot, opts)
     local e = ch:GetCharacterInventoryEntry(slot)
     local item = e and e.ItemInstance
     if not valid(item) then return nil end
-    local class = assert(item_pickups()[item:GetClass():GetFName():ToString()], "no pickup for " .. item:GetClass():GetFName():ToString())
+    local name = I.class_name(item:GetClass())
+    local class = assert(item_pickups()[name], "no pickup for " .. name)
     local at = opts.position
     if not at then
         local l = ch:K2_GetActorLocation()

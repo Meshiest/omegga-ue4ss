@@ -11,10 +11,10 @@ local BR = require("omegga.brickadia.internal").BR
 
 for _, ns in ipairs({
     "raw", "world", "server", "brick", "component", "wire", "var", "event", "player", "team",
-    "leaderboard", "entity", "zone", "npc", "nav", "bot", "act", "voice", "store", "perm", "timer",
+    "leaderboard", "entity", "zone", "npc", "bot", "act", "voice", "store", "perm", "timer",
     "command", "mod", "enums", "ui", "behavior", "prefab", "sound", "chat", "effect", "state",
     "metrics", "pickup", "gen", "guard", "secrets", "db", "region", "target", "afk",
-    "profile", "watch", "env", "config", "label", "mover", "math",
+    "profile", "watch", "env", "config", "label", "mover", "math", "luau",
 }) do
     BR[ns] = require("omegga.brickadia." .. ns)
 end

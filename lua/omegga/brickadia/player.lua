@@ -93,13 +93,13 @@ function player.id(ps) return guid(ps:GetUserId()) end
 --- The living character of a PlayerState, or nil.
 function player.character(ps)
     if not I.alive(ps) or not ps:HasLivingCharacter() then return nil end
-    local ch = BR.raw.obj(player_lib("GetStatePlayer", ps))
+    local ch = BR.raw.obj(player_lib("GetPlayerCharacter", ps))
     if ch and ch:IsValid() then return ch end
 end
 
 --- The team a PlayerState is on, or nil.
 function player.team(ps)
-    local t = BR.raw.obj(player_lib("GetStateTeam", ps))
+    local t = BR.raw.obj(player_lib("GetPlayerTeam", ps))
     if t and t:IsValid() then return t end
 end
 
@@ -128,7 +128,7 @@ function player.info(ps)
     local ch = BR.player.character(ps)
     local info = {
         name = str(ps:GetUserName()),
-        display_name = BR.raw.fstring(player_lib("GetStateDisplayName", ps)),
+        display_name = BR.raw.wirestring(player_lib("GetPlayerDisplayName", ps)),
         id = guid(ps:GetUserId()),
         owner = ps:GetIsOwner(),
         connected = BR.player.connected(ps),
@@ -232,7 +232,8 @@ local function sit_emote(ch)
     local sit = false
     ch.ActiveEmotes:ForEach(function(_, e)
         local c = e:get()
-        if c:IsValid() and c:GetFName():ToString() == "BP_Emote_Sit_C" then sit = true end
+        local name = c:IsValid() and c:GetFName():ToString()
+        if name == "base-emotes+sit" or name == "BP_Emote_Sit_C" then sit = true end
     end)
     return sit
 end
@@ -287,9 +288,12 @@ function player.in_zone(ch, zone) return BR.zone.contains(zone, ch) end
 
 -- Inventory: a character's slots hold items (weapons, tools) by class.
 
---- An item class by its class name ("Weapon_Knife_C" or "Weapon_Knife") or
+--- An item class by its content ID ("base:weapons/knife"), a short or older
+--- name ("Knife", "Weapon_Knife_C"; see BR.pickup.class), its class name or
 --- full path, or nil.
 function player.item_class(name)
+    local content = I.content("Items", "weapons", name)
+    if content then return content end
     if name:sub(1, 1) == "/" then
         local c = StaticFindObject(name)
         return c and c:IsValid() and c or nil
@@ -299,7 +303,9 @@ function player.item_class(name)
     if c and c:IsValid() then return c end
 end
 
---- A character's slots: { slot, count, item = class name or nil }, 0-based.
+--- A character's slots: { slot, count, item = the item's content ID
+--- ("base:weapons/pistol"; the class name for an item that isn't content) or
+--- nil }, 0-based.
 function player.inventory(ch)
     local inv = ch:GetCharacterInventory()
     local out = {}
@@ -309,10 +315,31 @@ function player.inventory(ch)
         out[#out + 1] = {
             slot = i,
             count = e.Count,
-            item = item and item:IsValid() and item:GetClass():GetFName():ToString() or nil,
+            item = item and item:IsValid() and I.class_name(item:GetClass()) or nil,
         }
     end
     return out
+end
+
+--- What a weapon has loaded. EA4 weapons load weapon resources
+--- ("base:resources/ammo_light"); returns the total loaded and, per resource
+--- the weapon declares, { loaded, min, max } by resource ID.
+function player.ammo(weapon)
+    I.valid(weapon, "the weapon")
+    local lib = I.cdo("BRLuauEntityLibrary")
+    local total, by = 0, {}
+    for id, r in pairs(I.content_list("WeaponResources")) do
+        local function q(fn)
+            return (string.unpack("<i4", BR.raw.call(lib, "BRLuauEntityLibrary", fn, { Self = BR.raw.ptr(weapon), Resource = BR.raw.ptr(r) }).ReturnValue))
+        end
+        local max = q("GetWeaponResourceMax")
+        if max ~= 0 then
+            local loaded = q("GetWeaponResource")
+            by[id] = { loaded = loaded, min = q("GetWeaponResourceMin"), max = max }
+            total = total + loaded
+        end
+    end
+    return total, by
 end
 
 --- Put an item (a class, or a name for BR.player.item_class) in a player's slot.

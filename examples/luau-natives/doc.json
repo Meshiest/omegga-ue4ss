@@ -1,0 +1,7 @@
+{
+  "name": "ue4ss-luau-natives",
+  "description": "Example of UE4SS Lua natives called from a Brickadia mod's Luau",
+  "author": "cake",
+  "config": {},
+  "commands": []
+}

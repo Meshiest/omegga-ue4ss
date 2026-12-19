@@ -4,10 +4,8 @@
 # Starts the game under UE4SS when the plugin prepared data/UE4SS for exactly
 # this binary (path, size, mtime in the ready marker), and without it otherwise:
 # a Steam update between preparing and launching, a missing runtime or an
-# unresolved signature must never stop the server from starting.
-#
-# Either way it adds Brickadia's crash reporter switch, so crashes of a modded
-# server don't reach Brickadia's crash collector.
+# unresolved signature must never stop the server from starting. omegga adds
+# Brickadia's crash reporter switch itself (doc.json launch.crashReports).
 set -euo pipefail
 
 dir=${OMEGGA_UE4SS_DIR:?set by the omegga-ue4ss launch env}
@@ -21,20 +19,11 @@ if [[ "$(head -c 4 "$game" | od -An -tx1 | tr -d ' \n')" == "7f454c46" ]]; then
   identity="$real $(stat -Lc '%s %Y' "$real")"
 fi
 
-# build-cl is "<identity>\n<changelist>", written by the plugin for one binary;
-# the switch only works with that binary's changelist
-crash_args=()
-if [[ -n $identity && -f $dir/build-cl && "$(head -n 1 "$dir/build-cl")" == "$identity" ]]; then
-  crash_args=("-AllowCustomArchivesAndDisableCrashReporterForVersion=CL$(sed -n 2p "$dir/build-cl")")
-else
-  echo "omegga-ue4ss: changelist of $game unknown; crash reports may be uploaded" >&2
-fi
-
 # skip <reason> <game command...>
 skip() {
   echo "omegga-ue4ss: $1; starting without UE4SS" >&2
   shift
-  exec "$@" "${crash_args[@]}"
+  exec "$@"
 }
 
 if [[ ! -f $dir/ready || ! -x $dir/run_ue4ss.sh || ! -f $dir/libUE4SS.so ]]; then
@@ -52,4 +41,4 @@ fi
 
 export UE4SS_CRASH_LOG_DIR=${UE4SS_CRASH_LOG_DIR:-$dir/crashes}
 mkdir -p "$UE4SS_CRASH_LOG_DIR"
-exec "$dir/run_ue4ss.sh" "$@" "${crash_args[@]}"
+exec "$dir/run_ue4ss.sh" "$@"

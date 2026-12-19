@@ -109,7 +109,7 @@ local as_controller = I.as_controller
 
 --- Put something in a hotbar slot (0-based): BR.prefab.template's description,
 --- e.g. { brick = "B_1x1_Round" }, { entity = "Entity_Ball" }, { prefab = hash },
---- { item = "Weapon_Pistol" }. The game checks the player may hold it.
+--- { item = "base:weapons/pistol" }. The game checks the player may hold it.
 function prefab.set_slot(ps, slot, what)
     -- an item from the template's bytes reaches the client but not the
     -- server's inventory (seen on CL16507: the slot stayed empty and the client

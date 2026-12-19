@@ -16,13 +16,20 @@ import { type ConsoleCommand, type ModConsoleCommand, outputLines, readModComman
 import { LuaMetrics } from './src/luametrics';
 import { type ModError, ModLogWatcher } from './src/modlog';
 import {
+  bridgeEndpoint,
   gameTypesDir,
   gameTypesStamp,
+  luauNativeNames,
+  luauPluginMods,
+  type PluginModDir,
   prepare,
   SOCKET_PATH_MAX,
   socketPath,
   ue4ssDir,
+  writeLuauNatives,
+  writeLuauPluginMods,
 } from './src/prepare';
+import { hostPlatform } from './src/runtime-keys';
 
 /** A UE4SS mod folder holds mod directories with Scripts/ (Lua) or dlls/ (C++). */
 function hasUe4ssMods(dir: string) {
@@ -71,7 +78,9 @@ const PLUGIN_DIR = path.resolve(__dirname, '..');
  *                                                            // pluginEvent('ue4ss:watch', from, data)
  *
  * Every Lua event is also emitted on omegga itself as `ue4ss:<event>`. See
- * docs/interop.md. The launch is doc.json's `launch` block (bin/launch.sh).
+ * docs/interop.md. The launch is doc.json's `launch` block: bin/launch.sh on
+ * Linux; on Windows omegga starts the exe itself and the dwmapi.dll proxy next
+ * to it loads UE4SS (see prepare).
  */
 export default class Ue4ssPlugin {
   readonly #bridge: Bridge;
@@ -87,19 +96,22 @@ export default class Ue4ssPlugin {
   #modChatCommands: ModConsoleCommand[] = [];
   /** omegga command listeners added at init, removed again at stop. */
   #consoleListeners: [string, (...args: string[]) => void][] = [];
+  /** UE4SS natives the game's Luau may call: the luau-natives setting. */
+  readonly #luauNatives: string[];
 
   constructor(
     private readonly omegga: OU,
-    _config?: PC,
+    config?: PC,
     store?: PS,
     metrics?: PM,
   ) {
+    this.#luauNatives = luauNativeNames(config?.['luau-natives']);
     this.#luaMetrics = new LuaMetrics(metrics, log.warn);
     this.#luaStore = store && new LuaStore(store);
     this.#databases = new LuaDatabases(
       path.join(omegga.dataPath, 'Saved', 'LuaDatabases'),
     );
-    this.#bridge = new Bridge(socketPath(omegga.dataPath), {
+    this.#bridge = new Bridge(bridgeEndpoint(PLUGIN_DIR, omegga.dataPath), {
       emit: (event, data) => this.#deliver(event, data),
       call: async (plugin, event, args) => {
         const target = await this.omegga.getPlugin(plugin);
@@ -131,15 +143,21 @@ export default class Ue4ssPlugin {
     }
   }
 
-  /** `mods/` of every other enabled plugin, of any format, that contains UE4SS mods. */
-  pluginModDirs(): string[] {
+  /** `mods/` of every other enabled plugin, of any format, that contains UE4SS mods, with the plugin's name. */
+  pluginMods(): PluginModDir[] {
     const own = fs.realpathSync(PLUGIN_DIR);
     return (this.omegga.pluginLoader?.plugins ?? [])
       .filter(p => p.isEnabled())
-      .map(p => path.join(p.path, 'mods'))
+      .map(p => ({ plugin: p.getName(), dir: path.join(p.path, 'mods') }))
       .filter(
-        dir => hasUe4ssMods(dir) && fs.realpathSync(path.dirname(dir)) !== own,
+        ({ dir }) =>
+          hasUe4ssMods(dir) && fs.realpathSync(path.dirname(dir)) !== own,
       );
+  }
+
+  /** `mods/` of every other enabled plugin, of any format, that contains UE4SS mods. */
+  pluginModDirs(): string[] {
+    return this.pluginMods().map(m => m.dir);
   }
 
   async init() {
@@ -149,13 +167,30 @@ export default class Ue4ssPlugin {
       path.join(this.omegga.dataPath, 'Saved', 'LuaStore'),
     );
     if (imported) log.info(`Imported ${imported} BR.store tables from Saved/LuaStore`);
-    const extraModDirs = this.pluginModDirs();
+    writeLuauNatives(this.omegga.dataPath, this.#luauNatives);
+    if (this.#luauNatives.length)
+      log.info(
+        "UE4SS natives the game's Luau may call:",
+        this.#luauNatives.join(', '),
+      );
+    const pluginMods = this.pluginMods();
+    // a plugin's mods expose <plugin>:<name> natives, open to the game's Luau
+    // because the owner installed the plugin
+    const namespaces = luauPluginMods(pluginMods, log.warn);
+    writeLuauPluginMods(this.omegga.dataPath, namespaces);
+    if (namespaces.size)
+      log.info(
+        "UE4SS mods whose natives the game's Luau may call as <plugin>:<name>:",
+        [...namespaces].map(([mod, plugin]) => `${mod} (${plugin})`).join(', '),
+      );
+    const extraModDirs = pluginMods.map(m => m.dir);
     if (extraModDirs.length)
       log.info('Loading UE4SS mods from', extraModDirs.join(', '));
     const result = await prepare({
       dataDir: this.omegga.dataPath,
       pluginDir: PLUGIN_DIR,
       gameBinary: this.omegga.getGameBinaryPath(),
+      gameBinaryDir: this.omegga.getGameBinaryDir(),
       extraModDirs,
       log,
     });
@@ -175,7 +210,7 @@ export default class Ue4ssPlugin {
     for (const v of result.vtables.filter(v => !v.ok))
       log.warn(`  vtable ${v.name}: ${v.note}`);
     const sock = socketPath(this.omegga.dataPath);
-    if (Buffer.byteLength(sock) > SOCKET_PATH_MAX)
+    if (hostPlatform() === 'linux' && Buffer.byteLength(sock) > SOCKET_PATH_MAX)
       log.warn(
         `the bridge socket path is longer than ${SOCKET_PATH_MAX} bytes, so plugins can't reach Lua: ${sock}`,
       );
@@ -263,21 +298,42 @@ export default class Ue4ssPlugin {
   }
 
   #generating: Promise<void> | null = null;
+  #quieting: Promise<void> | null = null;
   #stopped = false;
 
   #onMap = () => {
-    // A bot's character (BR.bot) is driven by an AI controller, so the game
-    // treats it as locally controlled, and aiming at a brick sends it looking
-    // for the HUD to show an interaction prompt. A dedicated server has no HUD,
-    // so each bot logs an error under LogBRDialogs every tick. The category is
-    // only about on-screen dialogs, which a server never shows. The engine
-    // ignores -LogCmds for it (the category registers too late), so it goes
-    // through the console on each map load, which every server start has.
-    this.omegga.writeln('log LogBRDialogs off');
+    this.#quieting ??= this.#quietDialogs()
+      .catch(e => log.warn('could not turn LogBRDialogs off:', e))
+      .finally(() => (this.#quieting = null));
     this.#generating ??= this.#generateTypes()
       .catch(e => log.warn('could not generate Lua types:', e))
       .finally(() => (this.#generating = null));
   };
+
+  /**
+   * A bot's character (BR.bot) is driven by an AI controller, so the game
+   * treats it as locally controlled, and aiming at a brick sends it looking for
+   * the HUD to show an interaction prompt. A dedicated server has no HUD, so
+   * each bot logs an error under LogBRDialogs every tick. The category is only
+   * about on-screen dialogs, which a server never shows. The engine ignores
+   * -LogCmds for it (the category registers too late), so it goes through the
+   * console on each map load, which every server start has.
+   *
+   * It waits until the mod answers, so the command arrives after UE4SS has
+   * started its Lua mods (right after the first map load) rather than in the
+   * middle of that. Without UE4SS there are no bots, so nothing to turn off.
+   */
+  async #quietDialogs() {
+    if (!fs.existsSync(path.join(ue4ssDir(this.omegga.dataPath), 'ready')))
+      return;
+    while (!this.#stopped) {
+      if ((await this.#bridge.exec('return true', 10_000)).ok) {
+        this.omegga.writeln('log LogBRDialogs off');
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, 2000));
+    }
+  }
 
   /**
    * Generate the game's Lua types once per game binary. Runs after a map load

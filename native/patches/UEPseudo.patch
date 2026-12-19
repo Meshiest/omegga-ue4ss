@@ -1,3 +1,440 @@
+diff --git a/include/Unreal/Core/Containers/Set.hpp b/include/Unreal/Core/Containers/Set.hpp
+index 0868846..94bd03d 100644
+--- a/include/Unreal/Core/Containers/Set.hpp
++++ b/include/Unreal/Core/Containers/Set.hpp
+@@ -1847,325 +1847,176 @@ namespace RC::Unreal {
+ 
+     // Untyped set type for accessing TSet data, like FScriptArray for TArray.
+     // Must have the same memory representation as a TSet.
++    //
++    // Brickadia is built with bUseCompactSetAsDefault (UE_USE_COMPACT_SET_AS_DEFAULT=1), so every engine
++    // TSet/TMap -- and therefore every FSetProperty/FMapProperty value -- is a TCompactSet
++    // (Engine/Source/Runtime/Core/Public/Containers/CompactSetBase.h, ScriptCompactSet.h):
++    //
++    //   ElementAllocatorType Elements;  // heap allocator: one pointer
++    //   int32 NumElements;
++    //   int32 MaxElements;
++    //
++    // Elements are packed in [0, NumElements) with no per-element hash fields (stride = element size
++    // rounded up to its alignment); the compact hash table lives in the same allocation after the
++    // elements. Every index below NumElements is valid, GetMaxIndex() == Num().
++    //
++    // Reading, iterating and key lookup (linear scan) are supported. Operations that would have to
++    // allocate through the engine or maintain the compact hash table are not implemented and throw
++    // rather than corrupt engine memory with the classic sparse-set algorithms.
+     template <typename Allocator, typename InDerivedType>
+     class TScriptSet
+     {
+         using DerivedType = typename TChooseClass<std::is_void_v<InDerivedType>, TScriptSet, InDerivedType>::Result;
+ 
++        [[noreturn]] static void ThrowUnsupported(const char* Operation)
++        {
++            throw std::runtime_error{fmt::format("TScriptSet::{} is not supported: this build uses compact TSet/TMap storage", Operation)};
++        }
++
+     public:
+         static FScriptSetLayout GetScriptLayout(int32 ElementSize, int32 ElementAlignment)
+         {
+-            FScriptSetLayout Result;
+-
+-            // TSetElement<TPair<Key, Value>>
+-            FStructBuilder SetElementStruct;
+-            int32 ElementOffset      = SetElementStruct.AddMember(ElementSize,           ElementAlignment);
+-            Result.HashNextIdOffset  = SetElementStruct.AddMember(sizeof(FSetElementId), alignof(FSetElementId));
+-            Result.HashIndexOffset   = SetElementStruct.AddMember(sizeof(int32),         alignof(int32));
+-            Result.Size              = SetElementStruct.GetSize();
+-            Result.SparseArrayLayout = FScriptSparseArray::GetScriptLayout(SetElementStruct.GetSize(), SetElementStruct.GetAlignment());
+-
+-            checkf(ElementOffset == 0, TEXT("The element inside the TSetElement is expected to be at the start of the struct"));
++            // Mirrors TScriptCompactSet::GetScriptLayout: { ElementSize, Max(ElementAlignment, 4) }.
++            // The element stride is the element size itself (callers pass sizes already rounded up to
++            // their alignment, e.g. FStructBuilder::GetSize()).
++            const int32 Alignment = FMath::Max(ElementAlignment, (int32)alignof(uint32));
+ 
++            FScriptSetLayout Result;
++            Result.HashNextIdOffset = INDEX_NONE; // no per-element hash fields in a compact set
++            Result.HashIndexOffset  = INDEX_NONE;
++            Result.Size             = ElementSize;
++            Result.SparseArrayLayout.Alignment = Alignment;
++            Result.SparseArrayLayout.Size      = ElementSize;
+             return Result;
+         }
+ 
+-        TScriptSet()
+-            : HashSize(0)
+-        {
+-        }
++        TScriptSet() = default;
+ 
+         bool IsValidIndex(int32 Index) const
+         {
+-            return Elements.IsValidIndex(Index);
++            return Index >= 0 && Index < NumElements;
+         }
+ 
+         bool IsEmpty() const
+         {
+-            return Elements.IsEmpty();
++            return NumElements == 0;
+         }
+ 
+         int32 Num() const
+         {
+-            return Elements.Num();
++            return NumElements;
+         }
+ 
+         int32 NumUnchecked() const
+         {
+-            return Elements.NumUnchecked();
++            return NumElements;
+         }
+ 
++        /** Compact storage has no holes: the index range is [0, Num()). */
+         int32 GetMaxIndex() const
+         {
+-            return Elements.GetMaxIndex();
++            return NumElements;
+         }
+ 
+         void* GetData(int32 Index, const FScriptSetLayout& Layout)
+         {
+-            return Elements.GetData(Index, Layout.SparseArrayLayout);
++            return Elements + static_cast<SIZE_T>(Layout.Size) * Index;
+         }
+ 
+         const void* GetData(int32 Index, const FScriptSetLayout& Layout) const
+         {
+-            return Elements.GetData(Index, Layout.SparseArrayLayout);
++            return Elements + static_cast<SIZE_T>(Layout.Size) * Index;
+         }
+ 
+         void MoveAssign(DerivedType& Other, const FScriptSetLayout& Layout)
+         {
+-            checkSlow(this != &Other);
+-            Empty(0, Layout);
+-            Elements.MoveAssign(Other.Elements, Layout.SparseArrayLayout);
+-            Hash.MoveToEmpty(Other.Hash);
+-            HashSize = Other.HashSize; Other.HashSize = 0;
++            ThrowUnsupported("MoveAssign");
+         }
+ 
+         void Empty(int32 Slack, const FScriptSetLayout& Layout)
+         {
+-            // Empty the elements array, and reallocate it for the expected number of elements.
+-            Elements.Empty(Slack, Layout.SparseArrayLayout);
+-
+-            // Calculate the desired hash size for the specified number of elements.
+-            const int32 DesiredHashSize = Allocator::GetNumberOfHashBuckets(Slack);
+-
+-            // If the hash hasn't been created yet, or is smaller than the desired hash size, rehash.
+-            if (Slack != 0 && (HashSize == 0 || HashSize != DesiredHashSize))
++            // Emptying a set that owns no allocation, without reserving, is a no-op.
++            if (Slack == 0 && MaxElements == 0 && Elements == nullptr)
+             {
+-                HashSize = DesiredHashSize;
+-
+-                // Free the old hash.
+-                Hash.ResizeAllocation(0, HashSize, sizeof(FSetElementId));
+-            }
+-
+-            FSetElementId* HashPtr = Hash.GetAllocation();
+-            for (int32 I = 0; I < HashSize; ++I)
+-            {
+-                HashPtr[I].Index = INDEX_NONE;
++                NumElements = 0;
++                return;
+             }
++            ThrowUnsupported("Empty");
+         }
+ 
+         void RemoveAt(int32 Index, const FScriptSetLayout& Layout)
+         {
+-            check(IsValidIndex(Index));
+-
+-            void* ElementBeingRemoved = Elements.GetData(Index, Layout.SparseArrayLayout);
+-
+-            // Remove the element from the hash.
+-            for (FSetElementId* NextElementId = &GetTypedHash(GetHashIndexRef(ElementBeingRemoved, Layout)); NextElementId->IsValidId(); NextElementId = &GetHashNextIdRef(Elements.GetData(NextElementId->Index, Layout.SparseArrayLayout), Layout))
+-            {
+-                if (NextElementId->Index == Index)
+-                {
+-                    *NextElementId = GetHashNextIdRef(ElementBeingRemoved, Layout);
+-                    break;
+-                }
+-            }
+-
+-            // Remove the element from the elements array.
+-            Elements.RemoveAtUninitialized(Layout.SparseArrayLayout, Index);
++            ThrowUnsupported("RemoveAt");
+         }
+ 
+-        /**
+-         * Adds an uninitialized object to the set.
+-         * The set will need rehashing at some point after this call to make it valid.
+-         *
+-         * @return  The index of the added element.
+-         */
+         int32 AddUninitialized(const FScriptSetLayout& Layout)
+         {
+-            int32 Result = Elements.AddUninitialized(Layout.SparseArrayLayout);
+-            return Result;
++            ThrowUnsupported("AddUninitialized");
+         }
+ 
+         void Rehash(const FScriptSetLayout& Layout, TFunctionRef<uint32 (const void*)> GetKeyHash)
+         {
+-            // Free the old hash.
+-            Hash.ResizeAllocation(0,0,sizeof(FSetElementId));
+-
+-            HashSize = Allocator::GetNumberOfHashBuckets(Elements.Num());
+-            if (HashSize)
+-            {
+-                // Allocate the new hash.
+-                checkSlow(FMath::IsPowerOfTwo(HashSize));
+-                Hash.ResizeAllocation(0, HashSize, sizeof(FSetElementId));
+-                for (int32 HashIndex = 0; HashIndex < HashSize; ++HashIndex)
+-                {
+-                    GetTypedHash(HashIndex) = FSetElementId();
+-                }
+-
+-                // Add the existing elements to the new hash.
+-                int32 Index = 0;
+-                int32 Count = Elements.Num();
+-                while (Count)
+-                {
+-                    if (Elements.IsValidIndex(Index))
+-                    {
+-                        FSetElementId ElementId(Index);
+-
+-                        void* Element = (uint8*)Elements.GetData(Index, Layout.SparseArrayLayout);
+-
+-                        // Compute the hash bucket the element goes in.
+-                        uint32 KeyHash = GetKeyHash(Element);
+-                        int32  HashIndex   = KeyHash & (HashSize - 1);
+-                        GetHashIndexRef(Element, Layout) = KeyHash & (HashSize - 1);
+-
+-                        // Link the element into the hash bucket.
+-                        GetHashNextIdRef(Element, Layout) = GetTypedHash(HashIndex);
+-                        GetTypedHash(HashIndex) = ElementId;
+-
+-                        --Count;
+-                    }
+-
+-                    ++Index;
+-                }
+-            }
+-        }
+-
+-    private:
+-        int32 FindIndexImpl(const void* Element, const FScriptSetLayout& Layout, uint32 KeyHash, TFunctionRef<bool (const void*, const void*)> EqualityFn)
+-        {
+-            const int32  HashIndex = KeyHash & (HashSize - 1);
+-
+-            uint8* CurrentElement = nullptr;
+-            for (FSetElementId ElementId = GetTypedHash(HashIndex);
+-                ElementId.IsValidId();
+-                ElementId = GetHashNextIdRef(CurrentElement, Layout))
++            // Nothing to hash in an empty set.
++            if (NumElements == 0)
+             {
+-                CurrentElement = (uint8*)Elements.GetData(ElementId.Index, Layout.SparseArrayLayout);
+-                if (EqualityFn(Element, CurrentElement))
+-                {
+-                    return ElementId.Index;
+-                }
++                return;
+             }
+-        
+-            return INDEX_NONE;
++            ThrowUnsupported("Rehash");
+         }
+ 
+-    public:
++        // Lookup scans the packed elements linearly instead of walking the compact hash table; the
++        // result is the same, and reading never depends on the hash table's layout.
+         int32 FindIndex(const void* Element, const FScriptSetLayout& Layout, TFunctionRef<uint32 (const void*)> GetKeyHash, TFunctionRef<bool (const void*, const void*)> EqualityFn)
+         {
+-            if (Elements.Num())
+-            {
+-                return FindIndexImpl(Element, Layout, GetKeyHash(Element), EqualityFn);
+-            }
+-
+-            return INDEX_NONE;
++            return FindIndexLinear(Element, Layout, EqualityFn);
+         }
+ 
+-
+         int32 FindIndexByHash(const void* Element, const FScriptSetLayout& Layout, uint32 KeyHash, TFunctionRef<bool (const void*, const void*)> EqualityFn)
+         {
+-            if (Elements.Num())
+-            {
+-                return FindIndexImpl(Element, Layout, KeyHash, EqualityFn);
+-            }
+-
+-            return INDEX_NONE;
++            return FindIndexLinear(Element, Layout, EqualityFn);
+         }
+ 
+         int32 FindOrAdd(const void* Element, const FScriptSetLayout& Layout, TFunctionRef<uint32(const void*)> GetKeyHash, TFunctionRef<bool(const void*, const void*)> EqualityFn, TFunctionRef<void(void*)> ConstructFn)
+         {
+-            uint32 KeyHash = GetKeyHash(Element);
+-            int32 OldElementIndex = FindIndexByHash(Element, Layout, KeyHash, EqualityFn);
++            const int32 OldElementIndex = FindIndexLinear(Element, Layout, EqualityFn);
+             if (OldElementIndex != INDEX_NONE)
+             {
+                 return OldElementIndex;
+             }
+-
+-            return AddNewElement(Layout, GetKeyHash, KeyHash, ConstructFn);
++            ThrowUnsupported("FindOrAdd (adding a new element)");
+         }
+ 
+         void Add(const void* Element, const FScriptSetLayout& Layout, TFunctionRef<uint32(const void*)> GetKeyHash, TFunctionRef<bool(const void*, const void*)> EqualityFn, TFunctionRef<void(void*)> ConstructFn, TFunctionRef<void(void*)> DestructFn)
+         {
+-            uint32 KeyHash = GetKeyHash(Element);
+-            int32 OldElementIndex = FindIndexByHash(Element, Layout, KeyHash, EqualityFn);
++            const int32 OldElementIndex = FindIndexLinear(Element, Layout, EqualityFn);
+             if (OldElementIndex != INDEX_NONE)
+             {
+-                void* ElementPtr = Elements.GetData(OldElementIndex, Layout.SparseArrayLayout);
+-
++                // Replacing an existing element keeps its hash, so the hash table stays valid.
++                void* ElementPtr = GetData(OldElementIndex, Layout);
+                 DestructFn(ElementPtr);
+                 ConstructFn(ElementPtr);
+-
+-                // We don't update the hash because we don't need to - the new element
+-                // should have the same hash, but let's just check.
+-                PRAGMA_DISABLE_DEPRECATION_WARNINGS
+-                // Disable deprecations warnings to stop warnings being thrown by our check macro.
+-                checkSlow(KeyHash == GetKeyHash(ElementPtr));
+-                PRAGMA_ENABLE_DEPRECATION_WARNINGS
+-            }
+-            else
+-            {
+-                AddNewElement(Layout, GetKeyHash, KeyHash, ConstructFn);
++                return;
+             }
++            ThrowUnsupported("Add (adding a new element)");
+         }
+ 
+     private:
+-        int32 AddNewElement(const FScriptSetLayout& Layout, TFunctionRef<uint32(const void*)> GetKeyHash, uint32 KeyHash, TFunctionRef<void(void*)> ConstructFn)
++        int32 FindIndexLinear(const void* Element, const FScriptSetLayout& Layout, TFunctionRef<bool (const void*, const void*)> EqualityFn) const
+         {
+-            int32 NewElementIndex = Elements.AddUninitialized(Layout.SparseArrayLayout);
+-
+-            void* ElementPtr = Elements.GetData(NewElementIndex, Layout.SparseArrayLayout);
+-            ConstructFn(ElementPtr);
+-
+-            const int32 DesiredHashSize = FDefaultSetAllocator::GetNumberOfHashBuckets(Num());
+-            if (!HashSize || HashSize < DesiredHashSize)
+-            {
+-                // rehash, this will link in our new element if needed:
+-                Rehash(Layout, GetKeyHash);
+-            }
+-            else
++            for (int32 Index = 0; Index < NumElements; ++Index)
+             {
+-                // link the new element into the set:
+-                int32 HashIndex = KeyHash & (HashSize - 1);
+-                FSetElementId& TypedHash = GetTypedHash(HashIndex);
+-                GetHashIndexRef(ElementPtr, Layout) = HashIndex;
+-                GetHashNextIdRef(ElementPtr, Layout) = TypedHash;
+-                TypedHash = FSetElementId(NewElementIndex);
++                if (EqualityFn(Element, GetData(Index, Layout)))
++                {
++                    return Index;
++                }
+             }
+-
+-            return NewElementIndex;
+-        }
+-
+-        typedef TScriptSparseArray<typename Allocator::SparseArrayAllocator> ElementArrayType;
+-        typedef typename Allocator::HashAllocator::template ForElementType<FSetElementId> HashType;
+-
+-        ElementArrayType Elements;
+-        mutable HashType Hash;
+-        mutable int32    HashSize;
+-
+-        FORCEINLINE FSetElementId& GetTypedHash(int32 HashIndex) const
+-        {
+-            return ((FSetElementId*)Hash.GetAllocation())[HashIndex & (HashSize - 1)];
+-        }
+-
+-        static FSetElementId& GetHashNextIdRef(const void* Element, const FScriptSetLayout& Layout)
+-        {
+-            return *(FSetElementId*)((uint8*)Element + Layout.HashNextIdOffset);
+-        }
+-
+-        static int32& GetHashIndexRef(const void* Element, const FScriptSetLayout& Layout)
+-        {
+-            return *(int32*)((uint8*)Element + Layout.HashIndexOffset);
++            return INDEX_NONE;
+         }
+ 
+-        // This function isn't intended to be called, just to be compiled to validate the correctness of the type.
+-        static void CheckConstraints()
+-        {
+-            typedef TScriptSet  ScriptType;
+-            typedef TSet<int32> RealType;
+-
+-            // Check that the class footprint is the same
+-            static_assert(sizeof (ScriptType) == sizeof (RealType), "TScriptSet's size doesn't match TSet");
+-            static_assert(alignof(ScriptType) == alignof(RealType), "TScriptSet's alignment doesn't match TSet");
+-
+-            // Check member sizes
+-            static_assert(sizeof(DeclVal<ScriptType>().Elements) == sizeof(DeclVal<RealType>().Elements), "TScriptSet's Elements member size does not match TSet's");
+-            static_assert(sizeof(DeclVal<ScriptType>().Hash)     == sizeof(DeclVal<RealType>().Hash),     "TScriptSet's Hash member size does not match TSet's");
+-            static_assert(sizeof(DeclVal<ScriptType>().HashSize) == sizeof(DeclVal<RealType>().HashSize), "TScriptSet's HashSize member size does not match TSet's");
+-
+-            // Check member offsets
+-            static_assert(STRUCT_OFFSET(ScriptType, Elements) == STRUCT_OFFSET(RealType, Elements), "TScriptSet's Elements member offset does not match TSet's");
+-            static_assert(STRUCT_OFFSET(ScriptType, Hash)     == STRUCT_OFFSET(RealType, Hash),     "TScriptSet's Hash member offset does not match TSet's");
+-            static_assert(STRUCT_OFFSET(ScriptType, HashSize) == STRUCT_OFFSET(RealType, HashSize), "TScriptSet's FirstFreeIndex member offset does not match TSet's");
+-        }
++        // TCompactSetBase<TSizedHeapAllocator<32>::ForElementType<uint8>> data members.
++        uint8* Elements{};
++        int32  NumElements{};
++        int32  MaxElements{};
+ 
+     public:
+         // These should really be private, because they shouldn't be called, but there's a bunch of code
+@@ -2197,6 +2048,7 @@ namespace RC::Unreal {
+     public:
+         using Super::Super;
+     };
++    static_assert(sizeof(FScriptSet) == 16, "FScriptSet must match TCompactSet's 16-byte footprint (Brickadia: UE_USE_COMPACT_SET_AS_DEFAULT=1)");
+ 
+     struct TSetPrivateFriend
+     {
+@@ -2285,4 +2137,4 @@ namespace RC::Unreal {
+     {
+         return !TSetPrivateFriend::LegacyCompareEqual(A, B);
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/include/Unreal/CoreUObject/UObject/UnrealType.hpp b/include/Unreal/CoreUObject/UObject/UnrealType.hpp
+index a9b2ee2..42d89a2 100644
+--- a/include/Unreal/CoreUObject/UObject/UnrealType.hpp
++++ b/include/Unreal/CoreUObject/UObject/UnrealType.hpp
+@@ -1857,9 +1857,12 @@ namespace RC::Unreal
+         FORCEINLINE FScriptSetHelper(const FSetProperty* InProperty, const void* InSet)
+             : ElementProp(const_cast<FProperty*>(InProperty->GetElementProp()))
+             , Set((FScriptSet*)InSet)  //@todo, we are casting away the const here
+-            , SetLayout(InProperty->GetSetLayout())
++            , SetLayout()
+         {
+             check(ElementProp);
++            // The layout cached on the property is the engine's FCompactSetLayout { Size, Alignment } on
++            // compact-set builds, which doesn't match FScriptSetLayout; rebuild it from the element property.
++            SetLayout = FScriptSet::GetScriptLayout(ElementProp->GetSize(), ElementProp->GetMinAlignment());
+         }
+ 
+         /**
 diff --git a/include/Unreal/NameTypes.hpp b/include/Unreal/NameTypes.hpp
 index 5c8ea29..b288c91 100644
 --- a/include/Unreal/NameTypes.hpp
@@ -87,6 +524,19 @@ index 9f3488c..1fd67c6 100644
  #else
      Function<FName(const CharType*, EFindName)> FName::ConstructorInternal;
  #endif
+diff --git a/src/TypeChecker.cpp b/src/TypeChecker.cpp
+index 95fa316..ac14012 100644
+--- a/src/TypeChecker.cpp
++++ b/src/TypeChecker.cpp
+@@ -549,6 +549,8 @@ namespace RC::Unreal
+             // Int8, LazyObject
+             find_all_property_types(STR("/Script/Landscape.LandscapeComponent"));
+             find_all_property_types(STR("/Script/VariantManagerContent.VariantObjectBinding"));
++            // LazyObject from Engine itself (TLazyObjectPtr<ALODActor> LODActor), for games without Landscape/VariantManager
++            find_all_property_types(STR("/Script/Engine.HLODProxyMesh"));
+             // UInt16, UInt32, UInt64, Int8, Int16, Int64
+             find_all_property_types(STR("/Script/Engine.IntSerialization"));
+             // Set, MulticastInlineDelegate, Delegate
 diff --git a/src/UnrealInitializer.cpp b/src/UnrealInitializer.cpp
 index 8a0359c..f67b2d0 100644
 --- a/src/UnrealInitializer.cpp

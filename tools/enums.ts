@@ -6,7 +6,9 @@
 //
 // The socket defaults as for acceptance ($OMEGGA_UE4SS_SOCKET, then
 // ./data/UE4SS/bridge.sock); the output defaults to types/enums.lua in this
-// repository, the copy editors load with the rest of the API types.
+// repository, the copy editors load with the rest of the API types. The header
+// names the build as $ENUMS_LABEL (such as EA4), or none: the game's own build
+// string never goes into the repository.
 import fs from 'node:fs';
 import path from 'node:path';
 import { Bridge } from '../src/bridge';
@@ -21,8 +23,9 @@ const out =
 async function main() {
   const bridge = new Bridge(socket);
   try {
+    const label = process.env.ENUMS_LABEL;
     const text = await bridge.eval<string>(
-      'BR_RELOAD()\nreturn BR.enums.render()',
+      `BR_RELOAD()\nreturn BR.enums.render(${label ? JSON.stringify(label) : 'false'})`,
     );
     const tmp = `${out}.tmp-${process.pid}`;
     fs.writeFileSync(tmp, text.endsWith('\n') ? text : `${text}\n`);

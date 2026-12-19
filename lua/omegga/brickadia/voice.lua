@@ -8,13 +8,21 @@ local I = require("omegga.brickadia.internal")
 local BR = I.BR
 local voice = {}
 
--- The routing function isn't reflected. The voice channel's ReceivedBunch (vtable
--- slot 91 of UBRVoiceChannel) calls it with every frame a client sends, as
+-- The routing function isn't reflected. The voice channel's ReceivedBunch calls
+-- it with every frame a client sends, which is what this looks for. On Linux the
+-- call passes (position, talk burst, frame) as
 --   mov rcx, [rsp+0x30]; mov r8d, [rsp+0x10]; lea rdx, [rsp+0x20]; call route
--- (position, talk burst, frame), which is what this looks for.
-local RECEIVED_BUNCH_SLOT = 91
-local CALL_SITE = "\x48\x8b\x4c\x24\x30\x44\x8b\x44\x24\x10\x48\x8d\x54\x24\x20\xe8"
+-- and the Win64 convention passes them as
+--   mov eax, [rsp+0x50]; mov r9, [rsp+0x30]; mov [rsp+0x20], eax; lea r8, [rsp+0x60]; call route
+-- ReceivedBunch's vtable slot moves between builds (EA4 moved it on Linux) and
+-- differs between the MSVC and Itanium layouts, so every virtual UBRVoiceChannel
+-- overrides is searched for that call; all the calls found must agree on the
+-- target (EA4's Linux server has two, both to the routing function).
+local WINDOWS = package.config:sub(1, 1) == "\\"
+local CALL_SITE = WINDOWS and "\x8b\x44\x24\x50\x4c\x8b\x4c\x24\x30\x89\x44\x24\x20\x4c\x8d\x44\x24\x60\xe8"
+    or "\x48\x8b\x4c\x24\x30\x44\x8b\x44\x24\x10\x48\x8d\x54\x24\x20\xe8"
 local SCAN_BYTES = 0x800
+local SCAN_SLOTS = 160
 
 -- Brickadia's voice frames are 20 ms of 24 kHz mono, counted in samples
 voice.FRAME_SECONDS = 0.02
@@ -25,14 +33,31 @@ local function route()
     if route_address then return route_address end
     local cdo = StaticFindObject("/Script/Brickadia.Default__BRVoiceChannel")
     if not (cdo and cdo:IsValid()) then error("no BRVoiceChannel class", 3) end
-    local vtable = string.unpack("<I8", __peek(__addr(cdo), 8))
-    local received = string.unpack("<I8", __peek(vtable + RECEIVED_BUNCH_SLOT * 8, 8))
-    local code = __peek(received, SCAN_BYTES)
-    local at = code:find(CALL_SITE, 1, true)
-    if not at then error("the voice routing call wasn't found; the game changed", 3) end
-    -- call rel32: the target is relative to the end of the instruction
-    local rel = string.unpack("<i4", code, at + #CALL_SITE)
-    route_address = received + (at - 1) + #CALL_SITE + 4 + rel
+    local function vtable_of(obj) return string.unpack("<I8", __peek(__addr(obj), 8)) end
+    local vtable = vtable_of(cdo)
+    local base = StaticFindObject("/Script/Engine.Default__Channel")
+    local base_vtable = base and base:IsValid() and vtable_of(base)
+    local function slot(vt, i)
+        local ok, bytes = pcall(__peek, vt + i * 8, 8)
+        return ok and string.unpack("<I8", bytes) or nil
+    end
+    local target
+    for i = 0, SCAN_SLOTS - 1 do
+        local fn = slot(vtable, i)
+        if fn and fn ~= 0 and not (base_vtable and slot(base_vtable, i) == fn) then
+            local ok, code = pcall(__peek, fn, SCAN_BYTES)
+            local at = ok and code:find(CALL_SITE, 1, true)
+            if at then
+                -- call rel32: the target is relative to the end of the instruction
+                local rel = string.unpack("<i4", code, at + #CALL_SITE)
+                local t = fn + (at - 1) + #CALL_SITE + 4 + rel
+                if target and t ~= target then error("the voice routing call is ambiguous; the game changed", 3) end
+                target = t
+            end
+        end
+    end
+    if not target then error("the voice routing call wasn't found; the game changed", 3) end
+    route_address = target
     return route_address
 end
 
@@ -149,9 +174,11 @@ end
 --- the talker's running sample count and `burst` their talk-burst counter.
 --- Returns a function that stops it.
 function voice.capture(fn)
+    -- start the pump first: a listener added before it fails would stay in
+    -- _G.BR_VOICE_LISTENERS across reloads and hear every later frame twice
+    pump()
     local key = {}
     listeners[key] = fn
-    pump()
     return function() listeners[key] = nil end
 end
 
@@ -242,7 +269,7 @@ function voice.recorder(opts)
             if #r.frames == 0 then recordings[key] = nil end
         end
     end)
-    local stop_capture = voice.capture(function(ps, frame)
+    local ok_capture, stop_capture = pcall(voice.capture, function(ps, frame)
         local key = __addr(ps)
         local ok, info = pcall(BR.player.info, ps)
         local name, id = ok and (info.display_name or info.name) or nil, ok and info.id or nil
@@ -255,6 +282,10 @@ function voice.recorder(opts)
         end
         r.frames[#r.frames + 1] = { at = clock, frame = frame }
     end)
+    if not ok_capture then
+        stop_tick()
+        error(stop_capture, 2)
+    end
     return function()
         stop_tick()
         stop_capture()

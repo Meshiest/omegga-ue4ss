@@ -1,8 +1,25 @@
+import crypto from 'node:crypto';
 import net from 'node:net';
 
+const PIPE_PREFIX = '\\\\.\\pipe\\';
+
 /**
- * Client for the BrickadiaBridge C++ mod's Unix socket (docs/interop.md). Lines
- * sent are `<target>\t<json>`, where the target is a Lua listener: the bridge mod
+ * Where to reach the BrickadiaBridge mod for an OMEGGA_UE4SS_SOCKET value (the
+ * game's environment). On Linux that is the socket file itself. On Windows the
+ * mod listens on the named pipe `\\.\pipe\omegga-ue4ss-<hash>`: the first 16
+ * hex digits of the sha256 of the value's exact UTF-8 bytes, so the plugin and
+ * the mod name the same pipe from the same string. A pipe name is used as is.
+ */
+export function bridgeAddress(socket: string, platform: string = process.platform) {
+  if (platform !== 'win32' || socket.startsWith(PIPE_PREFIX)) return socket;
+  const hash = crypto.createHash('sha256').update(Buffer.from(socket, 'utf8')).digest('hex').slice(0, 16);
+  return `${PIPE_PREFIX}omegga-ue4ss-${hash}`;
+}
+
+/**
+ * Client for the BrickadiaBridge C++ mod's socket (docs/interop.md): a Unix
+ * socket on Linux, a named pipe on Windows (bridgeAddress). Lines sent are
+ * `<target>\t<json>`, where the target is a Lua listener: the bridge mod
  * (`BrickadiaBridge`, for exec) or a mod id (for calls into Omegga.handle
  * handlers). Lines received are JSON with a `t` field. The mod hands each line
  * to Lua on the game thread at the start of the next engine tick.

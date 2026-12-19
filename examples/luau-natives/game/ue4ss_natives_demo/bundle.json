@@ -1,0 +1,8 @@
+{
+  "type": "Mod",
+  "modId": "ue4ss_natives_demo",
+  "name": "UE4SS natives demo",
+  "description": "Calls UE4SS Lua natives from a /ue4ss chat command",
+  "version": "1.0.0",
+  "dependencies": [{ "modId": "base", "version": ">=0.4.0" }]
+}

@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { Elf } from '../src/elf';
 import { readSignatureFile } from '../src/sigfile';
 import { usable, verifySignatures, writeSignatures } from '../src/verify';
+import { scratchDir } from './scratch';
 
 // Needs a real BrickadiaServer-Linux-Shipping, which can't be redistributed:
 //   GAME_BINARY=/path/to/BrickadiaServer-Linux-Shipping npm test
@@ -19,7 +19,7 @@ test('shipped signatures verify', { skip: !binary && 'GAME_BINARY not set' }, ()
 });
 
 test('a drifted AOB is corrected by its anchor', { skip: !binary && 'GAME_BINARY not set' }, () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omegga-ue4ss-drift-'));
+  const dir = scratchDir('drift-');
   for (const f of fs.readdirSync(shipped)) fs.copyFileSync(path.join(shipped, f), path.join(dir, f));
   // a prologue that exists nowhere, as after a codegen change
   fs.writeFileSync(

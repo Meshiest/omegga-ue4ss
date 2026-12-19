@@ -1,8 +1,15 @@
 {
   "name": "ue4ss",
-  "description": "Runs the Brickadia Linux server under UE4SS, with Lua and C++ mods from data/Mods",
+  "description": "Runs the Brickadia dedicated server (Linux or Windows) under UE4SS, with Lua and C++ mods from data/Mods",
   "author": "cake",
-  "config": {},
+  "config": {
+    "luau-natives": {
+      "description": "UE4SS Lua natives (BR.luau.native) from your own mods in data/Mods that the game's Luau may call with UE4SS.call. Mods of any world loaded on this server can call them, so list only natives that are safe for anyone to call. Natives from mods an installed plugin ships are named <plugin>:<name> and need no listing.",
+      "type": "list",
+      "itemType": "string",
+      "default": []
+    }
+  },
   "commands": [],
   "consoleCommands": [
     {
@@ -15,7 +22,8 @@
     }
   ],
   "launch": {
-    "wrapper": "bin/launch.sh",
+    "wrapper": { "linux": "bin/launch.sh" },
+    "crashReports": false,
     "env": {
       "OMEGGA_UE4SS_DIR": "${dataDir}/UE4SS",
       "OMEGGA_UE4SS_SOCKET": "${dataDir}/UE4SS/bridge.sock",

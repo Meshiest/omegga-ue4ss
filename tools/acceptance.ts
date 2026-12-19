@@ -2,19 +2,23 @@
 //
 //   npm run acceptance -- [bridge socket]
 //
-// The socket defaults to $OMEGGA_UE4SS_SOCKET, then ./data/UE4SS/bridge.sock
-// (run from the omegga directory). Prints PASS/FAIL per check and
-// `N/M passed`; exits 0 only when every check passes. Each run uses a fresh
-// nonce and its own spot on the plate, so it can be repeated on one server.
+// The socket defaults to $OMEGGA_UE4SS_SOCKET, then to the one omegga gives
+// the game, <omegga dir>/data/UE4SS/bridge.sock (run from the omegga
+// directory). On Windows the same value names the bridge's pipe, so the
+// argument is that value too, or the pipe (`\\.\pipe\omegga-ue4ss-...`).
+// Prints PASS/FAIL per check and `N/M passed`; exits 0 only when every check
+// passes. Each run uses a fresh nonce and its own spot on the plate, so it can
+// be repeated on one server.
 import { randomBytes, randomInt } from 'node:crypto';
 import path from 'node:path';
-import { Bridge } from '../src/bridge';
+import { Bridge, bridgeAddress } from '../src/bridge';
 
+// as doc.json's `${dataDir}/UE4SS/bridge.sock`, with omegga's dataDir
 const socket =
   process.argv[2] ??
   process.env.OMEGGA_UE4SS_SOCKET ??
-  path.join(process.cwd(), 'data', 'UE4SS', 'bridge.sock');
-const bridge = new Bridge(socket);
+  `${path.join(process.cwd(), 'data')}/UE4SS/bridge.sock`;
+const bridge = new Bridge(bridgeAddress(socket));
 const lua = <T = unknown>(source: string) =>
   bridge.eval<T>(`BR_RELOAD()\n${source}`);
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
@@ -136,6 +140,49 @@ const checks: [string, () => Promise<Outcome>][] = [
       return {
         ok: r.length > 0,
         detail: `${r.length} LogGlobalStatus lines, last: ${r.at(-1)?.slice(-45) ?? ''}`,
+      };
+    },
+  ],
+  [
+    // The AND gate's component type object has both kinds as reflected
+    // properties, with contents that don't change: its host brick in a TSet,
+    // its ports in TMaps keyed by name. UE4SS walks and hashes them with the
+    // engine's set layout, so a wrong layout shows up here as missing or
+    // garbled elements, or lookups that miss.
+    'read a TSet and a TMap',
+    async () => {
+      const r = await lua<{
+        set: string[];
+        inputs: string[];
+        outputs: string[];
+        counts: number[];
+        found: boolean[];
+      }>(`
+        local t = StaticFindObject("/Engine/Transient.${AND}")
+        local set, inputs, outputs, asset = {}, {}, {}, nil
+        t.AllowedBrickAssets:ForEach(function(e) asset = e:get(); set[#set + 1] = asset:GetFName():ToString() end)
+        t.WireInputPorts:ForEach(function(k) inputs[#inputs + 1] = k:get():ToString() end)
+        t.WireOutputPorts:ForEach(function(k) outputs[#outputs + 1] = k:get():ToString() end)
+        table.sort(inputs)
+        return {
+          set = set, inputs = inputs, outputs = outputs,
+          counts = { #t.AllowedBrickAssets, #t.WireInputPorts, #t.WireOutputPorts },
+          found = {
+            asset ~= nil and t.AllowedBrickAssets:Contains(asset),
+            t.WireInputPorts:Contains(FName("bInputB")),
+            t.WireInputPorts:Contains(FName("bNoSuchPort")),
+            t.WireOutputPorts:Find(FName("bOutput")) ~= nil,
+          },
+        }`);
+      const ok =
+        r.set.join() === 'B_1x1_Gate_Expr_LogicalAND' &&
+        r.inputs.join() === 'bInputA,bInputB' &&
+        r.outputs.join() === 'bOutput' &&
+        r.counts.join() === '1,2,1' &&
+        r.found.join() === 'true,true,false,true';
+      return {
+        ok,
+        detail: `set {${r.set}}, inputs {${r.inputs}}, outputs {${r.outputs}}, counts ${r.counts}, lookups ${r.found}`,
       };
     },
   ],
@@ -562,9 +609,9 @@ const checks: [string, () => Promise<Outcome>][] = [
       >(`
         local ps = _G.ACCEPTANCE_BOT
         local r = { place = BR.brick.changes(BR.act.place(ps, { position = { ${x}, ${y}, 6 }, size = { 5, 5, 6 }, color = { 0, 128, 255 } })) }
-        local hit = BR.world.raycast({ ${x}, ${y}, 200 }, { 0, 0, -1 })
-        local h = hit and hit.brick
-        if not h then error("nothing placed: report " .. require("omegga.json").encode(r.place) .. ", ray hit " .. require("omegga.json").encode(Omegga.plain(hit))) end
+        -- found in the grid: a brick has no collision for a raycast until the next tick
+        local h = BR.brick.in_box({ ${x} - 1, ${y} - 1, 5 }, { ${x} + 1, ${y} + 1, 7 })[1]
+        if not h then error("nothing placed: report " .. require("omegga.json").encode(r.place)) end
         r.paint = BR.brick.changes(BR.act.paint(ps, h, { color = { 255, 255, 0 }, material = "Glow" }))
         r.hide = BR.brick.changes(BR.act.set_visible(ps, h, false))
         r.hidden = not BR.brick.visible(h)
@@ -605,7 +652,8 @@ const checks: [string, () => Promise<Outcome>][] = [
             if info.message == "rewrite ${nonce}" then return "rewritten ${nonce} \u{e9}\u{1F389}" end
           end),
         }
-        local function brick() local hit = BR.world.raycast({ ${x}, ${y}, 200 }, { 0, 0, -1 }); return hit and hit.brick end
+        -- in the grid: a brick has no collision for a raycast until the next tick
+        local function brick() return BR.brick.in_box({ ${x} - 1, ${y} - 1, 5 }, { ${x} + 1, ${y} + 1, 7 })[1] end
         local r = {}
         BR.act.place(ps, { position = { ${x}, ${y}, 6 }, size = { 5, 5, 6 } })
         r.placedBlocked = brick() ~= nil
@@ -659,7 +707,8 @@ const checks: [string, () => Promise<Outcome>][] = [
         restored: boolean;
       }>(`
         local ps = _G.ACCEPTANCE_BOT
-        local function brick() local hit = BR.world.raycast({ ${x}, ${y}, 200 }, { 0, 0, -1 }); return hit and hit.brick end
+        -- in the grid: a brick has no collision for a raycast until the next tick
+        local function brick() return BR.brick.in_box({ ${x} - 1, ${y} - 1, 5 }, { ${x} + 1, ${y} + 1, 7 })[1] end
         local r = { vip = {} }
         -- the trace shows what placing checks
         __permission_trace(true)
@@ -1373,7 +1422,7 @@ const checks: [string, () => Promise<Outcome>][] = [
         BR.bot.look_at(g.ps, { ${x} + 30, ${y}, 10 })
         g.stop = BR.event.on("equip", function(_, i) g.log[#g.log + 1] = tostring(i.item) end)
         BR.bot.give(g.ps, "Pistol")
-        for _, e in ipairs(BR.player.inventory(ch)) do if e.item == "Weapon_Pistol_C" then g.slot = e.slot end end
+        for _, e in ipairs(BR.player.inventory(ch)) do if e.item == "base:weapons/pistol" then g.slot = e.slot end end
         BR.timer.after(0.5, function() BR.bot.equip(g.ps, g.slot) end)`);
       await sleep(8_000);
       const r = await lua<{ log: string[]; alive: boolean }>(`
@@ -1383,7 +1432,7 @@ const checks: [string, () => Promise<Outcome>][] = [
         BR.bot.remove(g.ps)
         if g.seat and BR.brick.valid(g.seat) then BR.brick.transaction(BR.player.server(), function(tx) tx.delete(BR.brick.id(g.seat)) end) end
         return r`);
-      const ok = r.alive && r.log.join() === 'Weapon_Pistol_C';
+      const ok = r.alive && r.log.join() === 'base:weapons/pistol';
       return {
         ok,
         detail: `server up after 8 s facing a seat; equip events ${JSON.stringify(r.log)}`,
@@ -1415,10 +1464,16 @@ const checks: [string, () => Promise<Outcome>][] = [
         g.label = BR.component.data(l.brick, "Component_TextDisplay").Text
         l:remove()
         g.world = BR.server.world()
-        local s = BR.store.for_world("acc-${nonce}")
-        s.set("k", 7)
-        g.world_store = BR.store.load("world." .. g.world:gsub("[^%w_%-%.]", "_") .. ".acc-${nonce}").k
-        BR.store.delete("world." .. g.world:gsub("[^%w_%-%.]", "_") .. ".acc-${nonce}")
+        if g.world then
+          local s = BR.store.for_world("acc-${nonce}")
+          s.set("k", 7)
+          g.world_store = BR.store.load("world." .. g.world:gsub("[^%w_%-%.]", "_") .. ".acc-${nonce}").k
+          BR.store.delete("world." .. g.world:gsub("[^%w_%-%.]", "_") .. ".acc-${nonce}")
+        else
+          -- a server on the bare map has no world to keep a store for: it must say so
+          local ok, err = pcall(BR.store.for_world, "acc-${nonce}")
+          g.world_store = (not ok and tostring(err):find("isn't known", 1, true)) and "refused, no world loaded" or tostring(err)
+        end
         Omegga.handle("acc_double_${nonce}", function(n) return n * 2 end)
         Omegga.invoke("acc_double_${nonce}", { 21 }, function(ok, v) g.invoked = ok and v end)
         local stop_ready = BR.event.on_ready(function() g.ready = true end)
@@ -1455,7 +1510,7 @@ const checks: [string, () => Promise<Outcome>][] = [
         cfg_default: 5,
         cfg_edited: 9,
         label: `label ${nonce}`,
-        world_store: 7,
+        world_store: r.world ? 7 : 'refused, no world loaded',
         invoked: 42,
         ready: true,
       };
@@ -1693,10 +1748,11 @@ const checks: [string, () => Promise<Outcome>][] = [
         local ps = BR.bot.spawn("pickups ${nonce}", { weapons = { "Pistol" } })
         local ch = BR.player.character(ps)
         local slot
-        for _, e in ipairs(BR.player.inventory(ch)) do if e.item == "Weapon_Pistol_C" then slot = e.slot end end
+        for _, e in ipairs(BR.player.inventory(ch)) do if e.item == "base:weapons/pistol" then slot = e.slot end end
         BR.player.tune(ch, slot, { damage = 2.5 })
         local p = BR.pickup.drop(ps, slot)
-        local r = { dropped = p:GetClass():GetFName():ToString(), damage = p.DamageMultiplier,
+        local name = require("omegga.brickadia.internal").class_name
+        local r = { dropped = name(p:GetClass()), damage = p.DamageMultiplier,
           emptied = ch:GetCharacterInventoryEntry(slot).ItemInstance == nil or not ch:GetCharacterInventoryEntry(slot).ItemInstance:IsValid() }
         local deny = true
         local taken = {}
@@ -1715,11 +1771,11 @@ const checks: [string, () => Promise<Outcome>][] = [
         p:HandlePickupAttempt(ch)
         r.taken = taken
         r.got = false
-        for _, e in ipairs(BR.player.inventory(ch)) do if e.item == "Weapon_Pistol_C" then r.got = true end end
+        for _, e in ipairs(BR.player.inventory(ch)) do if e.item == "base:weapons/pistol" then r.got = true end end
         r.gone = true
         for _, x in ipairs(BR.pickup.list()) do if __addr(x) == key then r.gone = false end end
         local s = BR.pickup.spawn("Ammo_Light", { ${ox + 400}, ${oy}, 30 }, { respawn = 0 })
-        r.spawned = s:GetClass():GetFName():ToString()
+        r.spawned = name(s:GetClass())
         s:K2_DestroyActor()
         for _, stop in ipairs(stops) do stop() end
         -- back to its AI controller in this same call: a character a player
@@ -1731,14 +1787,14 @@ const checks: [string, () => Promise<Outcome>][] = [
         BR.bot.remove(ps)
         return r`);
       const ok =
-        r.dropped === 'BP_ItemPickup_Pistol_C' &&
+        r.dropped === 'base:pickups/pistol' &&
         r.damage === 2.5 &&
         r.emptied &&
         r.refused &&
-        r.taken.join() === 'Weapon_Pistol_C' &&
+        r.taken.join() === 'base:weapons/pistol' &&
         r.got &&
         r.gone &&
-        r.spawned === 'BP_Pickup_Ammo_Light_C';
+        r.spawned === 'base:pickups/ammo_light';
       return {
         ok,
         detail: `dropped ${r.dropped} (damage ${r.damage}, slot emptied ${r.emptied}); refused ${r.refused}; taken ${r.taken.join()}; got it ${r.got}; pickup gone ${r.gone}; spawned ${r.spawned}`,
@@ -1761,7 +1817,7 @@ const checks: [string, () => Promise<Outcome>][] = [
           if p.Type == 2 then return "entity " .. p.EntityType:GetFName():ToString() end
           if p.Type == 3 then return "prefab" end
           local it = e.ItemInstance
-          if it and it:IsValid() then return "item " .. it:GetClass():GetFName():ToString() end
+          if it and it:IsValid() then return "item " .. require("omegga.brickadia.internal").class_name(it:GetClass()) end
           return "type " .. p.Type
         end
         BR.prefab.set_slot(ps, 7, { brick = "B_1x1_Round" })
@@ -1782,7 +1838,7 @@ const checks: [string, () => Promise<Outcome>][] = [
         return r`);
       const ok =
         r.slots.join() ===
-          'brick B_1x1_Round,entity Entity_Ball,item Weapon_Pistol_C' &&
+          'brick B_1x1_Round,entity Entity_Ball,item base:weapons/pistol' &&
         r.template === 'brick PB_DefaultBrick' &&
         (r.prefab === 'prefab' || r.prefab === 'none cached');
       return {
@@ -1935,7 +1991,8 @@ const checks: [string, () => Promise<Outcome>][] = [
       }>(`
         local ps = BR.player.server()
         local ok, r = pcall(function()
-          local b = BR.brick.builder({ size = { 5, 5, 5 }, owner = BR.player.owner_index() })
+          -- procedural half heights are even
+          local b = BR.brick.builder({ size = { 5, 5, 6 }, owner = BR.player.owner_index() })
           local ids = {}
           local t0 = os.clock()
           local placed = BR.brick.transaction(ps, function(tx)
@@ -1944,7 +2001,7 @@ const checks: [string, () => Promise<Outcome>][] = [
           local ms = (os.clock() - t0) * 1000
           local edit = BR.brick.transaction(ps, function(tx)
             tx.move(ids[1], { ${x}, ${y} + 40, 2000 })
-            tx.resize(ids[2], { 5, 5, 10 }, { ${x} + 20, ${y}, 2005 })
+            tx.resize(ids[2], { 5, 5, 10 }, { ${x} + 20, ${y}, 2004 })
             tx.color(ids[3], { 255, 0, 0 })
             tx.color(ids[4], { 0, 0, 255 }, "Glow", 8)
             tx.material(ids[5], "Metal")
@@ -2099,7 +2156,7 @@ const checks: [string, () => Promise<Outcome>][] = [
         BR.player.character(_G.ACCEPTANCE_BOT).ActiveEmotes:ForEach(function(_, e) active[#active + 1] = e:get():GetFName():ToString() end)
         return active`);
       return {
-        ok: r.includes('BP_Emote_Wave_C'),
+        ok: r.includes('base-emotes+wave'),
         detail: `active: ${r.join(', ') || 'none'}`,
       };
     },
@@ -2273,7 +2330,8 @@ const checks: [string, () => Promise<Outcome>][] = [
         local v = BR.player.character(ps):K2_GetActorLocation()
         local x, y = math.floor(v.X / 10) * 10 + 60, math.floor(v.Y / 10) * 10
         BR.act.place(ps, { position = { x, y, 6 }, asset = "B_Switch_Test" })
-        local switch = assert(BR.world.raycast({ x, y, 300 }, { 0, 0, -1 }).brick, "no switch placed")
+        -- in the grid: a brick has no collision for a raycast until the next tick
+        local switch = assert(BR.brick.in_box({ x - 1, y - 1, 5 }, { x + 1, y + 1, 7 })[1], "no switch placed")
         local S = "Component_Internal_AnimatedSwitch"
         local before = BR.component.get(switch, S, "bEnabled")
         BR.act.interact(ps, switch)
@@ -2283,91 +2341,6 @@ const checks: [string, () => Promise<Outcome>][] = [
       return {
         ok: r.before !== r.after,
         detail: `bEnabled ${r.before} -> ${r.after}, switch removed: ${r.deleted === 1}`,
-      };
-    },
-  ],
-  [
-    'bot finds a path around a wall',
-    async () => {
-      const [x, y] = [ox, oy + 360];
-      // the wall goes up a tick before the walk: a brick has no collision in the tick it is placed
-      await lua(`
-        BR.act.place(_G.ACCEPTANCE_BOT, { position = { ${x + 100}, ${y}, 30 }, size = { 5, 60, 30 } })
-        BR.world.teleport(BR.player.character(_G.ACCEPTANCE_BOT), ${x}, ${y}, 25)`);
-      await sleep(500);
-      const straight = await lua<boolean>(`
-        _G.ACCEPTANCE_PATHED = "walking"
-        BR.bot.path_to(_G.ACCEPTANCE_BOT, { ${x + 200}, ${y}, 25 }, {
-          on_arrive = function() _G.ACCEPTANCE_PATHED = "arrived" end,
-          on_fail = function() _G.ACCEPTANCE_PATHED = "failed" end })
-        return BR.nav.clear({ ${x}, ${y}, 25 }, { ${x + 200}, ${y}, 25 })`);
-      const result = await waitFor<string>(
-        'return _G.ACCEPTANCE_PATHED',
-        v => v !== 'walking',
-        15_000,
-      );
-      const end = await lua<number[]>(`
-        local wall = BR.world.raycast({ ${x + 100}, ${y}, 200 }, { 0, 0, -1 })
-        if wall and wall.brick then BR.act.hammer(_G.ACCEPTANCE_BOT, wall.brick) end
-        local v = BR.player.character(_G.ACCEPTANCE_BOT):K2_GetActorLocation()
-        return { v.X, v.Y }`);
-      const off = Math.hypot(end[0] - (x + 200), end[1] - y);
-      return {
-        ok: straight !== true && result === 'arrived' && off <= 40,
-        detail: `straight line blocked: ${straight !== true}, ${result} ${Math.round(off)} from the target`,
-      };
-    },
-  ],
-  [
-    'bake a nav graph and route over it',
-    async () => {
-      const [x, y] = [ox, oy + 360];
-      await lua(
-        `BR.act.place(_G.ACCEPTANCE_BOT, { position = { ${x + 100}, ${y}, 30 }, size = { 5, 60, 30 } })`,
-      );
-      await sleep(500);
-      await lua(`_G.ACCEPTANCE_BAKED = nil
-        BR.nav.bake({ ${x + 100}, ${y}, 25 }, { radius = 160, done = function(n) _G.ACCEPTANCE_BAKED = n end })`);
-      const baked = await waitFor<number | null>(
-        'return _G.ACCEPTANCE_BAKED',
-        n => typeof n === 'number',
-        20_000,
-      );
-      const r = await lua<{
-        open: number[][] | null;
-        closed: number[][] | null;
-      }>(`
-        BR.nav.graph(true)
-        local from, to = { ${x}, ${y}, 25 }, { ${x + 200}, ${y}, 25 }
-        local open = BR.nav.route(from, to)
-        -- close every edge out of the open route's middle node, as a circuit would
-        local mid = open and open[math.max(2, #open // 2)]
-        local handle
-        for _, n in ipairs(BR.nav.graph().nodes) do if mid and n.x == mid[1] and n.y == mid[2] then handle = n.handle end end
-        if handle then
-          local costs = BR.var.read_array(handle)
-          for i = 1, #BR.nav.GRAPH_DIRECTIONS do costs[i] = 0 end
-          BR.var.write_array(handle, costs)
-        end
-        local closed = BR.nav.route(from, to)
-        local function xy(p) if not p then return nil end local t = {} for _, q in ipairs(p) do t[#t + 1] = { math.floor(q[1]), math.floor(q[2]) } end return t end
-        return { open = xy(open), closed = xy(closed) }`);
-      await lua(`
-        local wall = BR.world.raycast({ ${x + 100}, ${y}, 200 }, { 0, 0, -1 })
-        if wall and wall.brick then BR.act.hammer(_G.ACCEPTANCE_BOT, wall.brick) end
-        BR.nav.unbake({ ${x + 100}, ${y} }, 200)`);
-      // the open route must go around the wall's end, not through it
-      const around =
-        r.open !== null &&
-        r.open.every(
-          ([px, py]) => Math.abs(px - (x + 100)) > 20 || Math.abs(py - y) > 60,
-        );
-      const rerouted =
-        r.closed !== null &&
-        JSON.stringify(r.closed) !== JSON.stringify(r.open);
-      return {
-        ok: (baked ?? 0) > 0 && around && rerouted,
-        detail: `${baked} nodes, route ${r.open?.length ?? 'none'} points, after closing a node ${r.closed ? `${r.closed.length} points, different: ${rerouted}` : 'no route'}`,
       };
     },
   ],
@@ -2399,7 +2372,7 @@ const checks: [string, () => Promise<Outcome>][] = [
     async () => {
       const before = await lua<number[]>(`
         local ps = _G.ACCEPTANCE_BOT
-        local cls = StaticFindObject("/Script/Brickadia.Default__BRLuauWorldLibrary"):FindEntityType("Entity_Ball", BR.world.context())
+        local cls = BR.entity.class("Entity_Ball")
         local v = BR.player.character(ps):K2_GetActorLocation()
         _G.ACCEPTANCE_BALL = BR.entity.spawn(cls, v.X, v.Y, v.Z + 200)
         BR.entity.attach(_G.ACCEPTANCE_BALL, ps, { socket = "Part_Head", offset = { 0, 0, 20 } })
@@ -2431,18 +2404,32 @@ const checks: [string, () => Promise<Outcome>][] = [
     'bot shoots another bot',
     async () => {
       const setup = await lua<{ teams: number[] } | string>(`
-        -- two teams whose settings allow weapon damage
-        local gs = FindFirstOf("BRGameStateBase")
-        local ids = {}
-        for _, team in ipairs(FindAllOf("BRGameModeTeam") or {}) do
-          if team:IsValid() and team.Settings.bWeaponDamageMode then ids[#ids + 1] = gs:GetTeamId(team) end
+        -- two teams whose settings allow weapon damage; a game mode without them
+        -- (the default one has a single building team) gets two for this run
+        local function weapon_teams()
+          local ids = {}
+          for _, team in ipairs(BR.team.list()) do
+            local id = BR.team.info(team).id
+            if id >= 0 and team.Settings.bWeaponDamageMode then ids[#ids + 1] = id end
+          end
+          return ids
         end
-        if #ids < 2 then return "this game mode has fewer than two teams with weapon damage" end
+        local ids = weapon_teams()
+        if #ids < 2 then
+          _G.ACCEPTANCE_TEAMS = {}
+          for _, side in ipairs({ "red", "blue" }) do
+            local name = "acc " .. side .. " ${nonce}"
+            BR.team.create(name).Settings:SetWeaponDamageMode(true)
+            table.insert(_G.ACCEPTANCE_TEAMS, name)
+          end
+          ids = weapon_teams()
+        end
+        if #ids < 2 then return "the game mode has fewer than two teams with weapon damage, and adding two failed" end
         local shooter = BR.bot.spawn("shooter ${nonce}", { team = ids[1], weapons = { "Pistol" } })
         local target = BR.bot.spawn("target ${nonce}", { team = ids[2], respawn_after = false })
         _G.ACCEPTANCE_SHOOTER, _G.ACCEPTANCE_TARGET = shooter, target
         for _, e in ipairs(BR.player.inventory(BR.player.character(shooter))) do
-          if e.item == "Weapon_Pistol_C" then BR.bot.equip(shooter, e.slot) end
+          if e.item == "base:weapons/pistol" then BR.bot.equip(shooter, e.slot) end
         end
         return { teams = { ids[1], ids[2] } }`);
       if (typeof setup === 'string') return { ok: false, detail: setup };
@@ -2456,10 +2443,10 @@ const checks: [string, () => Promise<Outcome>][] = [
       const r = await lua<{ hp: number; ammo: number; weapon: string }>(`
         BR.bot.fire(_G.ACCEPTANCE_SHOOTER, false)
         local w = BR.bot.weapon(_G.ACCEPTANCE_SHOOTER)
-        return { hp = BR.player.health(BR.player.character(_G.ACCEPTANCE_TARGET)), ammo = w.SimState.AmmoLoaded, weapon = w:GetFName():ToString() }`);
+        return { hp = BR.player.health(BR.player.character(_G.ACCEPTANCE_TARGET)), ammo = (BR.player.ammo(w)), weapon = require("omegga.brickadia.internal").class_name(w:GetClass()) }`);
       return {
         ok: r.hp < 100,
-        detail: `${r.weapon.replace(/_C_\d+$/, '')}: target at ${Math.round(r.hp)} health, ${r.ammo} rounds left`,
+        detail: `${r.weapon}: target at ${Math.round(r.hp)} health, ${r.ammo} rounds left`,
       };
     },
   ],
@@ -2469,7 +2456,7 @@ const checks: [string, () => Promise<Outcome>][] = [
       const slot = await lua<number | null>(`
         local ch = BR.player.character(_G.ACCEPTANCE_SHOOTER)
         for _, e in ipairs(BR.player.inventory(ch)) do
-          if e.item == "Weapon_Pistol_C" then
+          if e.item == "base:weapons/pistol" then
             local item = BR.player.tune(ch, e.slot, { damage = 0, name = "Foam pistol" })
             _G.ACCEPTANCE_TUNED = { slot = e.slot, damage = item.DamageMultiplier, name = item.DisplayName:ToString() }
             return e.slot
@@ -2529,10 +2516,10 @@ const checks: [string, () => Promise<Outcome>][] = [
     'bot reloads',
     async () => {
       const before = await lua<number>(
-        'BR.bot.reload(_G.ACCEPTANCE_SHOOTER) return BR.bot.weapon(_G.ACCEPTANCE_SHOOTER).SimState.AmmoLoaded',
+        'BR.bot.reload(_G.ACCEPTANCE_SHOOTER) return (BR.player.ammo(BR.bot.weapon(_G.ACCEPTANCE_SHOOTER)))',
       );
       const after = await waitFor<number>(
-        'return BR.bot.weapon(_G.ACCEPTANCE_SHOOTER).SimState.AmmoLoaded',
+        'return (BR.player.ammo(BR.bot.weapon(_G.ACCEPTANCE_SHOOTER)))',
         n => n > before,
         5_000,
       );
@@ -2590,16 +2577,16 @@ const checks: [string, () => Promise<Outcome>][] = [
         'local slot = BR.bot.give(_G.ACCEPTANCE_SHOOTER, "Longsword") BR.bot.equip(_G.ACCEPTANCE_SHOOTER, slot) return slot',
       );
       const held = await waitFor<string>(
-        'local w = BR.bot.weapon(_G.ACCEPTANCE_SHOOTER) return w and w:GetFName():ToString() or "none"',
-        w => w.startsWith('Weapon_Longsword'),
+        'local w = BR.bot.weapon(_G.ACCEPTANCE_SHOOTER) return w and require("omegga.brickadia.internal").class_name(w:GetClass()) or "none"',
+        w => w === 'base:weapons/longsword',
         5_000,
       );
       await lua(
         'BR.bot.remove(_G.ACCEPTANCE_SHOOTER) BR.bot.remove(_G.ACCEPTANCE_TARGET)',
       );
       return {
-        ok: held.startsWith('Weapon_Longsword'),
-        detail: `slot ${slot}, holding ${held.replace(/_C_\d+$/, '')}`,
+        ok: held === 'base:weapons/longsword',
+        detail: `slot ${slot}, holding ${held}`,
       };
     },
   ],
@@ -2750,6 +2737,10 @@ async function main() {
     _G.ACCEPTANCE_START = nil
     return #gone`).catch(() => 0);
   if (removed) console.log(`removed the run's own ${removed} bricks`);
+  // the teams 'bot shoots another bot' added, if the game mode had none to use
+  await lua(`
+    for _, name in ipairs(_G.ACCEPTANCE_TEAMS or {}) do BR.team.delete(name) end
+    _G.ACCEPTANCE_TEAMS = nil`).catch(() => undefined);
   const end = await footprint();
   if (start && end)
     console.log(

@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { type Elf } from './elf';
+import { type Pe } from './pe';
 import { hex, type Resolved, resolveAnchors } from './resolvers';
-import { pinnedSignature, readSignatureDir, resolveSignature } from './sigfile';
+import { pinnedSignature, readSignatureDir, readSignatureFile, resolveSignature } from './sigfile';
 
 /** Symbols UE4SS returns as code addresses; everything else is a global. */
 const FUNCTIONS = new Set([
@@ -33,8 +34,13 @@ export const REQUIRED = new Set([
  * - conflict: both look plausible but disagree. Nothing is written: pinning the
  *   wrong one hooks the wrong function, so the symbol counts as unresolved
  * - unresolved: neither resolves
+ * - ambiguous (Windows): the AOB's hits give different addresses, so which one
+ *   UE4SS takes depends on scan order
+ *
+ * On Windows there is no anchor: verified means the AOB resolves to exactly one
+ * function entry, or for a global to one address in writable data.
  */
-export type Status = 'verified' | 'corrected' | 'unverified' | 'conflict' | 'unresolved';
+export type Status = 'verified' | 'corrected' | 'unverified' | 'conflict' | 'unresolved' | 'ambiguous';
 
 export interface SymbolReport {
   symbol: string;
@@ -42,7 +48,8 @@ export interface SymbolReport {
   /** what UE4SS will use, when anything */
   address?: number;
   aob: { address?: number; hits: number; distinct: number; plausible: boolean };
-  anchor: Resolved & { plausible: boolean };
+  /** Linux only */
+  anchor?: Resolved & { plausible: boolean };
   note: string;
 }
 
@@ -93,11 +100,63 @@ export function verifySignatures(elf: Elf, sigDir: string): SymbolReport[] {
   });
 }
 
+/**
+ * Check the Windows signatures against the server exe as UE4SS would scan it:
+ * every executable section, each hit evaluated by the file's OnMatchFound.
+ * Each must give exactly one address, a function entry (from .pdata) for code
+ * and writable data for a global. Several hits are fine when they agree, as
+ * GMalloc's and GUObjectArray's do (each use of the global matches). A miss is
+ * reported as needing a new signature; nothing is pinned on Windows.
+ */
+export function verifyPeSignatures(pe: Pe, sigDir: string): SymbolReport[] {
+  const files = fs.readdirSync(sigDir).filter(f => f.endsWith('.lua')).sort();
+  const code = pe.codeRanges();
+  return files.map((f): SymbolReport => {
+    const symbol = path.basename(f, '.lua');
+    const isFunction = FUNCTIONS.has(symbol);
+    const what = isFunction ? 'function entry' : 'global';
+    const fail = (status: Status, note: string, aob: SymbolReport['aob'] = { hits: 0, distinct: 0, plausible: false }) =>
+      ({ symbol, status, aob, note: `needs a new signature: ${note}` });
+    let sig;
+    try {
+      sig = readSignatureFile(path.join(sigDir, f));
+    } catch (e) {
+      return fail('unresolved', (e as Error).message);
+    }
+    if (!sig.pattern) return fail('unresolved', 'a pinned address, which ASLR makes meaningless on Windows');
+    const hits = code.flatMap(r => sig.pattern!.scan(pe.data, r.start, r.end)).map(o => pe.rvaOf(o));
+    const results = new Set<number>();
+    const errors: string[] = [];
+    for (const h of hits) {
+      try {
+        results.add(sig.evaluate!(h, pe));
+      } catch (e) {
+        errors.push(`${hex(h)}: ${(e as Error).message}`);
+      }
+    }
+    const [address] = results;
+    const plausible = results.size === 1 && (isFunction ? pe.isFunctionStart(address) : pe.isWritable(address));
+    const aob = { address, hits: hits.length, distinct: results.size, plausible };
+    if (!hits.length) return fail('unresolved', 'the AOB has no match', aob);
+    if (errors.length) return fail('unresolved', `OnMatchFound failed at ${errors.join(', ')}`, aob);
+    if (results.size > 1)
+      return fail('ambiguous', `${hits.length} hits give ${results.size} addresses (${[...results].map(hex).join(', ')})`, aob);
+    if (!plausible) return fail('unresolved', `the AOB gives ${hex(address)}, which is not a ${what}`, aob);
+    const note = hits.length === 1 ? `1 hit, a ${what}` : `${hits.length} hits, all the same ${what}`;
+    return { symbol, status: 'verified', address, aob, note };
+  });
+}
+
+/** True when every Windows signature resolved: UE4SS has no other source there. */
+export function usablePe(reports: SymbolReport[]) {
+  return reports.length > 0 && reports.every(r => r.status === 'verified');
+}
+
 /** True when every required symbol resolves to something usable. */
 export function usable(reports: SymbolReport[]) {
   return [...REQUIRED].every(s => {
     const r = reports.find(x => x.symbol === s);
-    return r && r.status !== 'unresolved' && r.status !== 'conflict';
+    return r && r.status !== 'unresolved' && r.status !== 'conflict' && r.status !== 'ambiguous';
   });
 }
 

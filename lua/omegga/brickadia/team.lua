@@ -24,7 +24,7 @@ function team.info(team)
     end
     return {
         id = single("BRGameStateBase"):GetTeamId(team),
-        name = BR.raw.fstring(player_lib("GetTeamName", team)),
+        name = BR.raw.wirestring(player_lib("GetTeamName", team)),
         color = { c.R, c.G, c.B, c.A },
         members = members,
     }
@@ -115,10 +115,11 @@ end
 -- (SetWalkSpeedMultiplier, ...) take effect at once and replicate, so clients
 -- predict with the same values. The game mode has its own game-wide rules
 -- (BRGameModeRule_<Kind>: Rounds, TimeLimit, AutoSort...), in the same kind of
--- container on the game state; BR.world.rule reaches those. There is no rule
--- container on a player or character: a rule for one player means a team of
--- their own. Rules added here last until the game mode is reset or reloaded;
--- the game mode's saved settings are unchanged.
+-- container on the game state; BR.world.rule reaches those. A player can also
+-- have their own copy of a rule, given by the player rule gates, but it clears
+-- on death; a rule for one player that has to last means a team of their own. Rules added
+-- here last until the game mode is reset or reloaded; the game mode's saved
+-- settings are unchanged.
 
 local function rule_class(prefix, kind)
     local cls = StaticFindObject("/Script/Brickadia." .. prefix .. kind)

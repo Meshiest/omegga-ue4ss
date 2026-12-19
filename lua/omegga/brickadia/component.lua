@@ -5,7 +5,7 @@ local cdo, valid, wirestring, each_field, find_field, read_wirestring, read_wire
 local component = {}
 
 function component.port_name(port)
-    return BR.raw.fstring(BR.raw.call(cdo("BRLuauComponentLibrary"), "BRLuauComponentLibrary", "GetPortName", { Self = port }).ReturnValue)
+    return BR.raw.wirestring(BR.raw.call(cdo("BRLuauComponentLibrary"), "BRLuauComponentLibrary", "GetPortName", { Self = port }).ReturnValue)
 end
 
 local function struct_size(path)
@@ -16,8 +16,12 @@ local function struct_size(path)
 end
 
 local function port_names(type_object, offset, descriptor)
-    -- a sorted map: TArray of {FName key, descriptor}, at `offset` in the type
-    local data, num = string.unpack("<I8i4", __peek(__addr(type_object) + offset, 0x10))
+    -- a dense map: {FName key, descriptor} elements, then Num and Max, at `offset`
+    -- in the type
+    local data, num, max = string.unpack("<I8i4i4", __peek(__addr(type_object) + offset, 0x10))
+    if num < 0 or num > max or (num > 0 and data == 0) then
+        error(string.format("%s has no port map at +0x%x", type_object:GetFName():ToString(), offset), 3)
+    end
     local stride = 8 + struct_size("/Script/Brickadia." .. descriptor)
     local KS = StaticFindObject("/Script/Engine.Default__KismetStringLibrary")
     local names = {}
@@ -28,8 +32,6 @@ local function port_names(type_object, offset, descriptor)
     return names
 end
 
---- Port names of a component type (e.g. "BrickComponentType_Expr_LogicalAND"):
---- the FNames that port refs use, which are the property names (`bInputA`).
 --- Every registered component type object (native ones are named like their
 --- class, `BrickComponentType_Expr_LogicalAND`; Blueprint ones after theirs).
 function component.types()
@@ -56,11 +58,16 @@ function component.type(name)
     error("no component type " .. name)
 end
 
+--- Port names of a component type (e.g. "BrickComponentType_Expr_LogicalAND"):
+--- the FNames that port refs use, which are the property names (`bInputA`), as
+--- { inputs = { ... }, outputs = { ... } } in the type's own order. Where the type
+--- keeps them comes from the game's code (`__port_maps`).
 function component.ports(type)
     local t = BR.component.type(type)
+    local inputs, outputs = __port_maps()
     return {
-        inputs = port_names(t, 0x180, "BCSWireInputDescriptor"),
-        outputs = port_names(t, 0x190, "BCSWirePortDescriptor"),
+        inputs = port_names(t, inputs, "BCSWireInputDescriptor"),
+        outputs = port_names(t, outputs, "BCSWirePortDescriptor"),
     }
 end
 
@@ -208,7 +215,7 @@ end
 
 --- Which way a port of a brick's component goes, as the game validates wires for
 --- that placed brick: "input", "output", "both", or nil when `port` is no wire port.
---- Covers struct sub-ports ("ExitOffset.X"), which BR.component.ports doesn't list.
+--- Covers struct sub-ports ("ExitOffset.X").
 function component.port_direction(handle, ctype, port)
     local c = BR.component.handle(handle, ctype)
     if not c then error("the brick has no such component", 2) end

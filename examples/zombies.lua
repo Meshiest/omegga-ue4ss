@@ -1,18 +1,16 @@
--- Zombies: bots that hunt the nearest living player. A demo of BR.bot and
--- BR.nav; run it in the bridge (an omegga plugin's emitPlugin('exec', ...)):
+-- Zombies: bots that hunt the nearest living player. A demo of BR.bot; run it
+-- in the bridge (an omegga plugin's emitPlugin('exec', ...)):
 --
 --   local Z = dofile("<omegga>/plugins/ue4ss/examples/zombies.lua")
 --   Z.start(5)   -- five zombies at the spawn
 --   Z.stop()     -- remove them
 --
--- Each zombie walks straight at its victim when nothing is in the way, finds a
--- path around walls when something is, and hugs whoever it reaches.
+-- Each zombie walks straight at its victim (walls are not avoided) and hugs
+-- whoever it reaches.
 local Z = {}
 
 -- how often a zombie looks for its victim again, and how close it has to get
 local RETARGET, REACH = 1.0, 40
--- each zombie's path search gets this many traces a tick, so a horde stays cheap
-local SEARCH_BUDGET = 60
 
 _G.ZOMBIES = _G.ZOMBIES or {}
 
@@ -68,13 +66,7 @@ local function hunt(z)
         return
     end
     BR.bot.look(z.ps)
-    if BR.nav.clear(here, there) then
-        BR.bot.move_to(z.ps, there, { radius = REACH })
-    elseif not z.searching then
-        z.searching = true
-        local function done() z.searching = false end
-        BR.bot.path_to(z.ps, there, { radius = REACH, budget = SEARCH_BUDGET, on_arrive = done, on_fail = done })
-    end
+    BR.bot.move_to(z.ps, there, { radius = REACH })
 end
 
 --- Spawn `n` zombies and set them hunting.

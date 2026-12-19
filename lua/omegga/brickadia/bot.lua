@@ -53,14 +53,10 @@ local function state(ps)
     return s
 end
 
--- the weapon pickup Blueprint for a weapon name ("Pistol", "Longsword", ...)
+-- the weapon pickup for a weapon name: a content ID ("base:weapons/pistol"),
+-- or a short one ("Pistol", "Longsword", ...; see BR.pickup.class)
 local function pickup_class(name)
-    local path = "/Game/Pickups/Weapons/BP_ItemPickup_" .. name .. ".BP_ItemPickup_" .. name .. "_C"
-    local cls = StaticFindObject(path)
-    if not valid(cls) then
-        LoadAsset(path)
-        cls = StaticFindObject(path)
-    end
+    local cls = BR.pickup.class(name)
     if not valid(cls) then error("no weapon " .. tostring(name), 4) end
     return cls
 end
@@ -68,12 +64,15 @@ end
 -- Put a weapon into a player-held character, through a pickup as if it walked
 -- into one. Returns the inventory slot it went to, or nil.
 local function pick_up(ch, name)
-    local p = BR.world.spawn(pickup_class(name))
+    local cls = pickup_class(name)
+    local cdo = cls:GetCDO()
+    local item = I.class_name(cdo and cdo.ItemClass)
+    local p = BR.world.spawn(cls)
     local v = ch:K2_GetActorLocation()
     BR.world.teleport(p, v.X, v.Y, v.Z)
     p:HandlePickupAttempt(ch)
     for _, e in ipairs(BR.player.inventory(ch)) do
-        if e.item == "Weapon_" .. name .. "_C" then return e.slot end
+        if e.item == item then return e.slot end
     end
 end
 
@@ -108,8 +107,9 @@ local function driven(s)
 end
 
 --- Spawn a bot named `name` and return its PlayerState. opts: team (game mode
---- team id, default -1, unaffiliated), weapons (names: "Pistol", "Longsword",
---- ...; it gets them on every spawn), respawn_after (seconds after a death,
+--- team id, default -1, unaffiliated), weapons (content IDs such as
+--- "base:weapons/pistol", or short names: "Pistol", "Longsword", ...; it gets
+--- them on every spawn), respawn_after (seconds after a death,
 --- default 3; false: stay dead until BR.player.respawn, for game modes that run
 --- their own respawns), respawn = false (no character until BR.player.respawn).
 -- A bot's character counts as locally controlled (see Driving), so its tick
@@ -200,9 +200,9 @@ local function quiet_leaves()
 end
 
 --- Remove a bot: its character now, its controllers and PlayerState on the next
---- tick (it is still in BR.bot.list until then). The game's "left the game"
---- chat line is suppressed (chat broadcast in that same moment is dropped too);
---- clients still play the leave sound.
+--- tick (it is still in BR.bot.list until then; timers it owns end now). The
+--- game's "left the game" chat line is suppressed (chat broadcast in that same
+--- moment is dropped too); clients still play the leave sound.
 function bot.remove(ps)
     if not bot.is_bot(ps) then error("not a bot", 2) end
     quiet_leaves()
@@ -215,13 +215,12 @@ function bot.remove(ps)
     -- takes it down, PlayerState and tools included
     BR.player.controller(ps):SetLifeSpan(0.01)
     bots[__addr(ps)] = nil
+    -- gone for timers it owns from now, not from when the game drops it
+    I.removed_bots[I.object_key(ps)] = true
 end
 
--- how close a waypoint along the way counts as reached, and how close to a
--- waypoint that needs a jump the bot jumps
-local WAYPOINT_RADIUS, JUMP_DISTANCE = 12, 35
 -- a route making less progress than this per check is stuck
-local STUCK_CHECK, STUCK_PROGRESS, REPLANS = 1.0, 15, 3
+local STUCK_CHECK, STUCK_PROGRESS = 1.0, 15
 
 local function callback(fn, ps, what)
     if not fn then return end
@@ -235,38 +234,22 @@ local function end_route(s, arrived)
     callback(arrived and r.on_arrive or r.on_fail, s.ps, arrived and "on_arrive" or "on_fail")
 end
 
--- Head for the route's current waypoint: advance past reached ones, jump where
--- the path climbs, and replan (path_to routes) or give up when stuck.
+-- Head for the route's target, and give up (on_fail) when stuck.
 local function steer(s, ch, dt)
     local r = s.route
     local loc = ch:K2_GetActorLocation()
-    local pt = r.points[r.i]
-    local last = r.i == #r.points
-    local tx, ty = pt[1] - loc.X, pt[2] - loc.Y
+    local tx, ty = r.target[1] - loc.X, r.target[2] - loc.Y
     local dist = math.sqrt(tx * tx + ty * ty)
-    if dist <= (last and r.radius or WAYPOINT_RADIUS) then
-        if last then
-            -- stop where it arrived, rather than slide on past
-            ch.CharacterMovement:StopMovementImmediately()
-            return end_route(s, true)
-        end
-        r.i, r.best = r.i + 1, nil
-        return steer(s, ch, dt)
-    end
-    if pt.jump and r.jumped ~= r.i and dist < JUMP_DISTANCE then
-        s.jump, r.jumped = true, r.i
+    if dist <= r.radius then
+        -- stop where it arrived, rather than slide on past
+        ch.CharacterMovement:StopMovementImmediately()
+        return end_route(s, true)
     end
     r.waited = (r.waited or 0) + dt
     if r.waited >= STUCK_CHECK then
         local stuck = r.best and r.best - dist < STUCK_PROGRESS
         r.waited, r.best = 0, dist
-        if stuck then
-            if r.goal and r.replans < REPLANS then
-                return bot.path_to(s.ps, r.goal, r.opts, r.replans + 1)
-            elseif r.goal or r.on_fail then
-                return end_route(s, false)
-            end
-        end
+        if stuck and r.on_fail then return end_route(s, false) end
     end
     s.dx, s.dy = tx / dist, ty / dist
 end
@@ -372,23 +355,19 @@ function bot.move(ps, x, y)
     if len == 0 then s.dx, s.dy = nil, nil else s.dx, s.dy = x / len, y / len end
 end
 
-local function route(points, opts)
-    return { points = points, i = 1, radius = opts.radius or 40, on_arrive = opts.on_arrive, on_fail = opts.on_fail }
-end
-
 --- Walk straight to world point `target` {x, y, z}. opts.radius: how close
 --- counts as there (default 40 units); opts.on_arrive(ps) runs on arrival, and
 --- opts.on_fail(ps), if given, when it stops getting closer. Walls are not
---- avoided: see BR.bot.path_to.
+--- avoided.
 function bot.move_to(ps, target, opts)
     opts = opts or {}
     bot.stop(ps)
-    state(ps).route = route({ target }, opts)
+    state(ps).route = { target = target, radius = opts.radius or 40, on_arrive = opts.on_arrive, on_fail = opts.on_fail }
 end
 
---- Walk a round of `points` ({ {x, y, z}, ... }) again and again, waiting
---- opts.wait seconds at each (default 0), with BR.bot.path_to around walls
---- when opts.pathfind, else straight lines. Returns a function that stops it.
+--- Walk a round of `points` ({ {x, y, z}, ... }) again and again, in straight
+--- lines, waiting opts.wait seconds at each (default 0). Returns a function
+--- that stops it.
 function bot.patrol(ps, points, opts)
     opts = opts or {}
     assert(#points >= 1, "a patrol needs points")
@@ -397,8 +376,7 @@ function bot.patrol(ps, points, opts)
     local function next_point()
         if stopped or not bot.is_bot(ps) then return end
         i = i % #points + 1
-        local walk = opts.pathfind and bot.path_to or bot.move_to
-        walk(ps, points[i], { radius = opts.radius, on_arrive = function()
+        bot.move_to(ps, points[i], { radius = opts.radius, on_arrive = function()
             BR.timer.after(opts.wait or 0, go, { owner = ps })
         end, on_fail = function()
             BR.timer.after(1, go, { owner = ps })
@@ -432,44 +410,17 @@ function bot.follow(ps, target, opts)
     end, { owner = ps })
 end
 
---- Walk to world point `target` {x, y, z} along a path BR.nav finds: around
---- walls, up steps, jumping up ledges. The search takes a few ticks; the bot
---- starts once it has a path. When the bot stops getting closer it finds a new
---- path from where it is, up to three times. opts: radius (default 40),
---- on_arrive(ps), on_fail(ps) (no path, or stuck), graph = true to follow the
---- baked graph (BR.nav.route, at once) instead of searching, and the
---- BR.nav.find options.
-function bot.path_to(ps, target, opts, replans)
-    opts = opts or {}
-    local s = state(ps)
-    bot.stop(ps)
-    local ch = BR.player.character(ps)
-    if not ch then error("the bot has no living character", 2) end
-    local v = ch:K2_GetActorLocation()
-    local function follow(path)
-        s.search = nil
-        if not path then return callback(opts.on_fail, ps, "on_fail") end
-        local r = route(path, opts)
-        r.i = math.min(2, #path)
-        r.goal, r.opts, r.replans = target, opts, replans or 0
-        s.route = r
-    end
-    if opts.graph then return follow(BR.nav.route({ v.X, v.Y, v.Z }, target)) end
-    s.search = BR.nav.find({ v.X, v.Y, v.Z }, target, follow, opts)
-end
-
---- Stop walking, and drop any route or path search (without its callbacks).
+--- Stop walking, and drop any route (without its callbacks).
 function bot.stop(ps)
     local s = bots[__addr(ps)]
     if not s then return end
-    if s.search then s.search() end
-    s.dx, s.dy, s.route, s.search = nil, nil, nil, nil
+    s.dx, s.dy, s.route = nil, nil, nil
 end
 
---- Whether the bot is walking, heading somewhere, or looking for a path.
+--- Whether the bot is walking or heading somewhere.
 function bot.moving(ps)
     local s = bots[__addr(ps)]
-    return s ~= nil and (s.dx ~= nil or s.route ~= nil or s.search ~= nil)
+    return s ~= nil and (s.dx ~= nil or s.route ~= nil)
 end
 
 --- Look at yaw and pitch (degrees; yaw 0 is +x, 90 is +y). The bot keeps this
@@ -535,8 +486,9 @@ function bot.fly(ps, on)
     character(ps).CharacterMovement:SetMovementMode(on and 5 or 1, 0)
 end
 
---- Give the bot a weapon by name ("Pistol", "Longsword", ...; the part after
---- BP_ItemPickup_ in /Game/Pickups/Weapons) and return the slot it went to.
+--- Give the bot a weapon by content ID ("base:weapons/pistol") or short name
+--- ("Pistol", "Longsword", ...; see BR.pickup.class) and return the slot it
+--- went to.
 --- Only a character a player controller holds takes a pickup, so it is handed
 --- back for that moment.
 function bot.give(ps, name)

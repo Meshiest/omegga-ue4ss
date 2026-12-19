@@ -2,7 +2,7 @@
   "name": "omegga-ue4ss",
   "version": "0.3.0",
   "private": true,
-  "description": "UE4SS for Brickadia Linux servers, as an omegga plugin",
+  "description": "UE4SS for Brickadia dedicated servers on Linux and Windows, as an omegga plugin",
   "license": "CC0-1.0",
   "scripts": {
     "typecheck": "tsc -p .",

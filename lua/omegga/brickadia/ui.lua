@@ -372,7 +372,7 @@ end
 local function watch_answers()
     if dialogs.hooked then return end
     dialogs.hooked = true
-    local L = __fn_layout(CONTROLLER .. ":ServerWireMessageBoxAnswered")
+    local L = I.layout(CONTROLLER .. ":ServerWireMessageBoxAnswered")
     BR.event.hook(CONTROLLER .. ":ServerWireMessageBoxAnswered", function(_, p)
         local id = string.unpack("<I4", p, L.RequestID.offset + 1)
         -- answered after its timeout: the dialog was BR's, so the game doesn't see it either
@@ -386,7 +386,7 @@ local function watch_answers()
         answer(id, accepted, text)
         return false
     end)
-    local F = __fn_layout(CONTROLLER .. ":ServerWireMessageBoxFailedToOpen")
+    local F = I.layout(CONTROLLER .. ":ServerWireMessageBoxFailedToOpen")
     BR.event.hook(CONTROLLER .. ":ServerWireMessageBoxFailedToOpen", function(_, p)
         local id = string.unpack("<I4", p, F.RequestID.offset + 1)
         if not dialogs.pending[id] then return nil end

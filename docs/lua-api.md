@@ -25,7 +25,6 @@ bytes, a builder 0x38, a port ref 8, a wire value 0x28. Treat them as tokens; la
 | `BR.entity` | entities and dynamic grids |
 | `BR.zone` | zones (zone projector bricks): their boxes and who is in them |
 | `BR.npc` | the game's own AI bots (Bot Spawn bricks) |
-| `BR.nav` | walking paths over a brick world |
 | `BR.bot` | bots: players with no client behind them |
 | `BR.act` | things a player does by hand (tools, chat, emotes, clicks), for bots and real players |
 | `BR.voice` | audio through voice chat, as if a player said it |
@@ -95,15 +94,16 @@ short a single long call into the game. Tested: an endless loop in a timer was s
 Arguments that name something in the game (a brick asset, an item, an entity class, a rule
 kind, an explosion, a permission, an emote, an emoji) take plain strings, and
 `types/enums.lua` lists every one as a LuaLS alias, so an editor completes them:
-`BR.brick.builder({ asset = "` offers the 527 brick assets. The file is generated from a
-running server on Release-EA3-CL-16507; after a game update, regenerate it with
-`npm run enums -- <bridge socket>`.
+`BR.brick.builder({ asset = "` offers the 598 brick assets. The file is generated from a
+running EA4 server; after a game update, regenerate it with
+`ENUMS_LABEL=<build> npm run enums -- <bridge socket>`, where the label names the build in
+the header, such as `EA4`.
 
 | | |
 |--|--|
 | `BR.enums.list(kind)` | the names of one kind, live from the game: `brick_asset`, `component`, `item`, `entity`, `explosion`, `team_rule`, `game_rule`, `permission`, `material`, `collision`, `emote`, `emoji` |
 | `BR.enums.all()` | `{ [kind] = names }` (about 1.5 s: it walks every loaded object) |
-| `BR.enums.render(build?)` / `BR.enums.write(path, build?)` | the alias file as text / written to `path` |
+| `BR.enums.render(build?)` / `BR.enums.write(path, build?)` | the alias file as text / written to `path`; `build` names the build in the header (default: the server's build string), and `false` leaves it out |
 
 The lists come from what the game has loaded, which on a dedicated server is its whole
 brick and item catalog.
@@ -259,10 +259,10 @@ transaction got `appear "placed"`, and deleting it got `remove`.
 |--|--|
 | `BR.component.types()` | every registered component type object (about 400) |
 | `BR.component.type(name)` | by transient name (`"BrickComponentType_Expr_LogicalAND"`) or part of a Blueprint type's name (`"BotSpawn"`, `"Component_BrickPropertyChanger"`) |
-| `BR.component.ports(type)` | `{ inputs = {...}, outputs = {...} }`: the port FNames refs use |
+| `BR.component.ports(type)` | `{ inputs = {...}, outputs = {...} }`: the port FNames refs use, struct sub-ports (`"MoveTarget.X"`) included |
 | `BR.component.input_port(type, port)` / `BR.component.output_port(type, port)` | port ref bytes |
 | `BR.component.port_name(port)` | a port ref's name back |
-| `BR.component.port_direction(handle, type, port)` | `"input"`, `"output"`, `"both"`, or nil when the field is no wire port, as the game validates wires for that placed brick; covers struct sub-ports such as `"ExitOffset.X"`, which `ports` doesn't list |
+| `BR.component.port_direction(handle, type, port)` | `"input"`, `"output"`, `"both"`, or nil when the field is no wire port, as the game validates wires for that placed brick, struct sub-ports such as `"ExitOffset.X"` included |
 | `BR.component.handle(handle, type)` | the brick's component of that type as its 8-byte component handle (the id wires address), or nil |
 | `BR.wire.bool(v)`, `BR.wire.int(v)`, `BR.wire.double(v)`, `BR.wire.string(text)` | wire value bytes |
 | `BR.player.server()` | the PlayerState Lua acts as: transactions, admin gates, its own bricks ([why](brickadia-internals.md#transactions-and-trust)). Not in `BR.player.list()` |
@@ -295,7 +295,8 @@ id. Positions and sizes are whole grid units, orientations as for `BR.brick.plac
 | `tx.place_entity(class, transform, opts?)` | returns the new entity's id; `opts.frozen`, `opts.owner` (owner index) |
 | `tx.move_entity(entity, transform)` / `tx.delete_entity(entity)` | |
 | `tx.entity_color(entity, slot, {r, g, b, a?})` | |
-| `tx.physics(entity, enabled)` | |
+| `tx.frozen(entity, frozen)` | a frozen entity stays where it is and doesn't simulate |
+| `tx.physics(entity, enabled)` | `tx.frozen(entity, not enabled)`: EA4 removed the game's physics switch from transactions, so this freezes or unfreezes |
 | `tx.connect_joint(jointId, entity, transform)` / `tx.disconnect_joint(jointId, entity)` | connect an entity to the joint `jointId` (an id) at `transform`, or disconnect it |
 
 A transform is a `BR.brick.transform` table or its bytes. Report counters: `BricksPlaced`,
@@ -403,7 +404,7 @@ Each value is converted to the field's own type, read from reflection:
 | `FloatProperty`, `DoubleProperty` | number |
 | `Struct<WireString>` (names, labels, messages) | string |
 | `NameProperty` | string |
-| `ObjectProperty`, `ClassProperty` (an asset reference gate's `Asset`, a property gate's `ComponentType`) | the asset's name, which the game resolves as in its own edits (`"Weapon_APCarbine"`, `"BA_AMB_Abstract_Subtle_Interference"`); an object field also takes the UObject |
+| `ObjectProperty`, `ClassProperty` (an asset reference gate's `Asset`, a property gate's `ComponentType`) | the asset's name, which the game resolves as in its own edits (`"base:weapons/ap_carbine"`, `"BA_AMB_Abstract_Subtle_Interference"`); an object field also takes the UObject |
 | a struct (`Struct<Vector>`, ...) | write its fields with a dotted path |
 
 Anything else (arrays, maps, soft references) raises an error naming the field and
@@ -540,8 +541,9 @@ quiet, and a receiver gate on the target grid counted it.
 
 How it works: every Send Custom Event gate ends in one native dispatcher, which the bridge
 hooks to hear events. To send, BR looks the event up in the registry the dispatcher uses
-(receivers by name, global or per owner, then by target entity) and queues it on each receiver
-with the same functions the dispatcher calls, so no gate is placed.
+(receivers by name, global or per owner, then by target entity), resolves each receiver as the
+dispatcher does, and queues the event with the dispatcher's own enqueue function, so no gate is
+placed.
 
 Existing senders and receivers built in game can be renamed with
 `BR.component.set(brick, "Event_CustomGlobal", { EventName = "door_open" })`. A receiver's
@@ -735,7 +737,7 @@ were not checked.
 | `BR.team.delete(name_or_team)` | delete a team; its members become unaffiliated |
 | `BR.team.rule(team, kind, create?)` | the team's rule of `kind`, added unless `create` is false; change it with its setters |
 | `BR.team.rules(team)` / `BR.team.remove_rule(team, kind_or_rule)` | `{ kind, rule }` for each rule / take one off |
-| `BR.team.rule_kinds()` | every kind this build has (45 on Release-EA3-CL-16507) |
+| `BR.team.rule_kinds()` | every kind the running build has |
 
 ### Team rules
 
@@ -748,11 +750,31 @@ speed, jump height, health, grab force multipliers), `HealthRegeneration`, `Infi
 `RestrictedBricks`, `CustomCollision`, `Uniform`, `Music`, `HiddenTeam`, `TrackScore`. Rules added
 here last until the game mode is reset or reloaded; its saved settings don't change.
 
-Rules exist only on teams and on the game as a whole: players and characters have no rule
-container. For one player, put them on a team of their own (`BR.team.create`); for everyone,
-add the kind as a game-wide rule (`BR.world.rule`). Both were checked on a bot: a team's
-`SetWalkSpeedMultiplier(2)` doubled its max speed (148 to 296), and the same rule game-wide
-applied to a player with no team (148 to 222 at 1.5) and was undone by removing it.
+For everyone, add the kind as a game-wide rule (`BR.world.rule`). Team and game-wide rules
+were both checked on a bot: a team's `SetWalkSpeedMultiplier(2)` doubled its max speed (148 to 296), and the same rule
+game-wide applied to a player with no team (148 to 222 at 1.5) and was undone by removing it.
+
+A single player can also have their own copy of a rule. The game gives these out through
+five gates (Add, Remove and Has Player Rule, Get and Set Player Rule Property); `BR` has no
+call for them yet. A player's copy differs from a team's rule in two ways:
+
+- It starts from the rule the player is under (their team's or the game's settings).
+- It is cleared when they die, so it doesn't carry over a respawn.
+
+The gates never change the team's or the game's own rules: Remove takes the player's copy away
+and they go back to those, and Set Player Rule Property gives the player a copy first if they
+have none. Has Player Rule and Get Player Rule Property read the rule the player
+is under, whether it is their own copy, their team's or the game's; Get gives the rule's default
+when none applies. The gates name the rule by its class (`BRGameModeTeamRule_HealthRegeneration`),
+as a string, and a property by its name. The game's own Luau can run the same gates: place the
+gate's brick with `Builder` (`B_1x1_Gate_Exec_AddPlayerRule`, hidden with `visible = false`), get
+it with `Gate.AddPlayerRule:Get(brick)`, set its `ruleType` and `character` (plus `propertyName`
+and `value` for the property gates), then call `:Exec()`. Outputs such as Get's `value` update on
+a later tick, so read them after a `task.wait`, not straight after `:Exec()`. The brick is saved
+with the world like any other, so delete it when done.
+
+Until `BR` covers them, a rule that has to outlive death, or whose settings shouldn't be
+clamped, still needs a team of the player's own (`BR.team.create`).
 
 ```lua
 local slow = BR.team.create("Prisoners", { color = { 120, 120, 120 }, friendly_damage = false })
@@ -853,10 +875,11 @@ Int64 values by name, on a PlayerState or a team.
 
 | | |
 |--|--|
-| `BR.player.inventory(ch)` | `{ slot, count, item }` per slot (0-based; `item` is the class name or nil) |
-| `BR.player.give(ps, slot, item, count?)` | `item`: a class, `"Weapon_Knife"`, or a full class path |
+| `BR.player.inventory(ch)` | `{ slot, count, item }` per slot (0-based; `item` is the item's content ID, such as `"base:weapons/pistol"`, the class name for an item that isn't content, or nil) |
+| `BR.player.give(ps, slot, item, count?)` | `item`: a class, a content ID (`"base:weapons/knife"`), a short name (`"Knife"`, `"Weapon_Knife"`), or a full class path |
 | `BR.player.clear_slot(ps, slot)` | |
 | `BR.player.item_class(name)` | the class, or nil |
+| `BR.player.ammo(weapon)` | what a weapon has loaded: the total, and `{ loaded, min, max }` per weapon resource it declares, by ID (`base:resources/ammo_light`); EA4 has no single loaded-ammo field |
 | `BR.player.tune(ch, slot, opts)` | change the item in a slot: `damage`, `speed` (multipliers), `scale`, `projectile_scale`, `projectile` (another projectile class), `name`, `colors`; returns the item |
 
 NPCs have inventories but no controller to give to. Bricks, entities and prefabs go in slots with
@@ -982,7 +1005,7 @@ checks the player may hold them.
 
 `what` is one of `{ brick = "B_1x1_Round" }` (a `BR.BrickAsset`; `size = {x, y, z}` half extents
 for procedural bricks, default the asset's own), `{ entity = "Entity_Ball" }`, `{ prefab = hash }`
-(64 hex digits, from `BR.prefab.cached`; `preserve_ownership`), `{ item = "Weapon_Pistol" }`, with
+(64 hex digits, from `BR.prefab.cached`; `preserve_ownership`), `{ item = "base:weapons/pistol" }`, with
 `count`.
 
 ```lua
@@ -1061,7 +1084,10 @@ end
 ## Item pickups
 
 `BR.pickup` places item, ammo and health pickups, drops a player's item as one, and decides per
-player who may take them.
+player who may take them. In EA4 weapons, items and pickups are content, named by content ID
+(`base:weapons/pistol`, `base:pickups/ammo_light`); `BR.player.inventory`, `BR.pickup.on` and
+the other reports name items that way, and every function that takes a name also takes the short
+one (`"Pistol"`, `"Ammo_Light"`).
 
 ```lua
 -- a weapon spawn that comes back 30 s after it is taken
@@ -1080,11 +1106,11 @@ BR.pickup.on(function(ps, pk, item) print(BR.player.info(ps).display_name .. " t
 
 | Function | Does |
 | --- | --- |
-| `class(what)` | the pickup class for a short name (`"Pistol"`, `"Ammo_Light"`, `"Health_Small"`), a pickup class name, an item class name (`"Weapon_Pistol"`) or a class |
+| `class(what)` | the pickup class for a pickup's content ID (`"base:pickups/pistol"`, `"base:pickups/ammo_light"`), an item's (`"base:weapons/pistol"`), a short name (`"Pistol"`, `"Ammo_Light"`, `"Health_Small"`, snake-cased into the base content's ID), an older class name (`"BP_ItemPickup_Pistol"`, `"Weapon_Pistol"`) or a class |
 | `spawn(what, position, opts)` | place one; opts `respawn` (seconds, 0 never), `once` (removed once taken), `multi`, and the item's tuning as `BR.player.tune` names it (`damage`, `speed`, `name`, `projectile`, `projectile_scale`, `colors`) |
 | `drop(ps, slot, opts)` | take the item out of the slot and leave it where they stand (or `opts.position`), its tuning kept; it goes away once taken unless `opts.once = false` |
 | `gate(fn)` | `fn(player, pickup)` returning false stops that player taking that pickup; it stays enabled for everyone else. Returns a remover |
-| `on(fn)` | `fn(player, pickup, item)` after someone takes a pickup; `item` is the item class name, nil for ammo and health. Returns a remover |
+| `on(fn)` | `fn(player, pickup, item)` after someone takes a pickup; `item` is the item's content ID (`"base:weapons/pistol"`), nil for ammo and health. Returns a remover |
 | `list()` | every pickup in the world |
 
 A pickup is taken through its `HandlePickupAttempt(Pawn)`, a Blueprint native event that the
@@ -1138,13 +1164,12 @@ kill, so read `info.killer_player`, which `BR` resolves from the weapon or proje
 |--|--|
 | `BR.bot.move(ps, x, y)` | walk in world direction (x, y) until told otherwise; (0, 0) stops |
 | `BR.bot.move_to(ps, {x, y, z}, opts?)` | walk straight there; `opts.radius` (default 40), `opts.on_arrive(ps)`, `opts.on_fail(ps)` when it stops getting closer. Walls are not avoided |
-| `BR.bot.path_to(ps, {x, y, z}, opts?)` | walk there along a [`BR.nav`](#navigation) path: around walls, up steps, jumping up ledges; finds a new path when stuck (three times), then `on_fail` |
 | `BR.bot.stop(ps)` / `BR.bot.moving(ps)` | |
 | `BR.bot.look(ps, yaw, pitch)` | degrees, yaw 0 is +x; `look(ps)` hands facing back to the walking direction |
 | `BR.bot.look_at(ps, {x, y, z})` | from the character's eyes |
 | `BR.bot.jump(ps)` | |
 | `BR.bot.crouch(ps, on)` / `BR.bot.sprint(ps, on)` / `BR.bot.fly(ps, on)` | held until released; `fly` sets the movement mode itself, with no permission check |
-| `BR.bot.give(ps, weapon)` | a weapon by name (`"Pistol"`, `"Longsword"`: the part after `BP_ItemPickup_`); returns its slot |
+| `BR.bot.give(ps, weapon)` | a weapon by content ID (`"base:weapons/pistol"`) or short name (`"Pistol"`, `"Longsword"`, as `BR.pickup.class` takes it); returns its slot |
 | `BR.bot.equip(ps, slot)` | switch to an inventory slot (0-based, as `BR.player.inventory` numbers them) |
 | `BR.bot.fire(ps, on)` / `BR.bot.reload(ps)` / `BR.bot.weapon(ps)` | hold or release the trigger; reload; the weapon in hand. It fires where the bot looks |
 
@@ -1165,44 +1190,8 @@ BR.bot.fire(gunner, true)
 Weapon damage follows the game mode: a team whose settings turn weapon damage off (the
 unaffiliated team, usually) takes none.
 
-## Navigation
-
-There is no navmesh in a brick world, so `BR.nav` samples the ground as it searches: a 20-unit
-grid, each cell's floor found by a ray cast down, a sweep the size of a character for headroom, and
-a sweep between cells for walls. Steps up to the character's step height (16) are walked, ledges up
-to a jump (50) are jumped, drops up to 200 are fallen. The search spends a few hundred traces a
-tick (about 10 ms; `opts.budget`) until it is done, so the path arrives a few ticks later.
-Characters do not block paths.
-
-| | |
-|--|--|
-| `BR.nav.find(from, to, done, opts?)` | `done(path)`: floor points `{x, y, z, jump = true?}` from `from` to `to`, straight runs merged; `done(nil)` when there is none within `opts.max_nodes` cells (default 3000). Returns a function that cancels it |
-| `BR.nav.clear(from, to)` | whether a character could walk straight there (one sweep) |
-| `BR.nav.CHARACTER` | the figure the paths are for: `radius`, `height`, `step`, `jump`, `drop` |
-
-A brick placed this tick has no collision until the next one, so neither does the path.
-
-### A baked graph
-
-`BR.nav.find` searches the world each time. A baked graph is laid into the build once, saved with
-it, and editable by circuits. Each node is a hidden, non-colliding Array Variable gate standing on
-the floor, 40 units apart on a world-aligned grid. It holds 9 numbers: the cost of the edge to the
-neighbouring node in each direction of `BR.nav.GRAPH_DIRECTIONS` (+x, -x, +y, -y, then the four
-diagonals; 0 means no edge), then a marker. A circuit that sets an element (Set Array Element on
-the node's variable) changes that edge for the next route: 0 closes it (a door, a hazard), a
-larger cost makes routes avoid it.
-
-| | |
-|--|--|
-| `BR.nav.bake(seed, opts?)` | flood out from `seed` over every cell a character can reach within `opts.radius` (default 1000) and place a node on each, over a few ticks; `opts.done(count)`. Returns a cancel function |
-| `BR.nav.unbake(center?, radius?)` | remove nodes within `radius` of `center`, or all of them |
-| `BR.nav.graph(reload?)` | the nodes in the world, cached; `true` reads the world again (after a bake) |
-| `BR.nav.route(from, to)` | Dijkstra over the graph with the costs the gates hold now; floor points like `BR.nav.find`'s, or nil. Synchronous: no traces |
-| `BR.bot.path_to(ps, target, { graph = true })` | a bot follows a graph route |
-
-Node gates take up the space they stand in, so a brick can't be placed exactly where a node is.
-[`examples/zombies.lua`](../examples/zombies.lua) is a horde of bots that hunt the nearest player:
-straight at them when `BR.nav.clear`, along a path when not.
+[`examples/zombies.lua`](../examples/zombies.lua) is a horde of bots that walk straight at the
+nearest player.
 
 ## Player actions
 
@@ -1217,14 +1206,14 @@ report it produced, the same shape as `BR.brick.transaction`'s; all zeros when t
 | | |
 |--|--|
 | `BR.act.place(ps, opts)` | Placer: `opts.position` (grid units, the brick's center), `asset` (default `PB_DefaultBrick`), `size` (half extents, procedural bricks), `orientation`, `color {r, g, b}`, `material` (a `BR.brick.MATERIAL` name), `alpha` (0 to 5, default 5), `count {x, y, z}` for a volume (as the placer's drag sends it: the game lays out `ceil(count / 2)` copies along each axis), `spacing {x, y, z}` (an extra gap), `signs {x, y, z}` (1 or -1, which way copies go) |
-| `BR.act.place_prefab(ps, opts)` | Placer, as a client's paste: `opts.prefab` (a cached prefab's hash, from `BR.prefab.cached`), `position`, `orientation`, `count`, `spacing`, `preserve_ownership`. It sets the placer's current placeable and the copy size a client would send. The game limits how often a player pastes (`BR.Permission.Prefabs.BypassTimeout` lifts it); a paste refused for that leaves an empty report |
+| `BR.act.place_prefab(ps, opts)` | Placer, as a client's paste: `opts.prefab` (a cached prefab's hash, from `BR.prefab.cached`), `position`, `orientation`, `count`, `spacing`, `preserve_ownership`. It sets the placer's current placeable and the copy size a client would send. The game limits how often a player pastes (`BR.Permission.BuildLimitBypass.PrefabTimeout` lifts it); a paste refused for that leaves an empty report |
 | `BR.act.hammer(ps, brick)` | Hammer: delete the brick |
 | `BR.act.paint(ps, brick, opts)` | Painter: `opts.color`, `material`, `alpha`; only what is given changes |
 | `BR.act.set_visible(ps, brick, visible)` | Applicator |
 | `BR.act.set_collision(ps, brick, channels)` | Applicator: `BR.brick.ALL_COLLISION`, or 0 |
 | `BR.act.wire(ps, from, to)` | Connector: `from`/`to` are `{ brick, type, port }`; disconnects instead if the wire exists |
 | `BR.act.say(ps, message)` | chat as the player (`BR.event.on("chat")` sees it) |
-| `BR.act.emote(ps, emote)` / `BR.act.stop_emote(ps)` | `emote` is a `BR.act.EMOTE` value: `Beckon`, `Clap`, `Dab`, `Facepalm`, `HatBow`, `Hug`, `Nod`, `Point`, `ShakeHead`, `Shrug`, `Sit`, `Think`, `TipHat`, `Wave` |
+| `BR.act.emote(ps, emote)` / `BR.act.stop_emote(ps)` | `emote` is a `BR.act.EMOTE` value (the emote's content ID, `base:emotes/wave`): `Beckon`, `Clap`, `Dab`, `Facepalm`, `HatBow`, `Hug`, `Nod`, `Point`, `ShakeHead`, `Shrug`, `Sit`, `Think`, `TipHat`, `Wave`; a content ID or an older Blueprint name (`BP_Emote_Wave`) works too |
 | `BR.act.interact(ps, brick, nearby?)` / `BR.act.stop_interact(ps)` | click a brick (a button stays held until `stop_interact`) |
 
 ```lua
@@ -1389,8 +1378,8 @@ with a trigger and `BR.wire.string` keys.
 | `BR.world.sweep(origin, direction, radius, opts?)` | the same with a sphere |
 | `BR.world.overlap_sphere(center, radius, opts?)` | actors in a sphere, once each: `{ actor, grid }` (grid set when the actor is a brick grid); same `opts` |
 | `BR.world.overlap_box(center, extent, opts?)` | the same for a box of half size `extent` |
-| `BR.world.explode(position, opts?)` | an explosion's effect and sound: `kind` (default `BP_Rocket_Explosion`), `normal`, `scale`, `damage` (multiplier), `projectiles`; returns whether it went off. Damage to characters wasn't seen in testing (probably needs an instigator), so treat it as an effect |
-| `BR.world.explosion_kinds()` | the 35 kinds: weapon explosions (`BP_Dynamite_Explosion`, `BP_PipeBomb_Explosion`, ...) and impact effects (`Explosion_Shotgun`, `Explosion_Player_Impact_Headshot`, ...) |
+| `BR.world.explode(position, opts?)` | an explosion's effect and sound: `kind` (a content ID, or its last part: `"rocket"`; default `base:explosions/rocket`), `normal`, `scale`, `damage` (multiplier), `projectiles`; returns whether it went off. Damage to characters wasn't seen in testing (probably needs an instigator), so treat it as an effect |
+| `BR.world.explosion_kinds()` | the explosions' content IDs, 34 in EA4: weapon explosions (`base:explosions/dynamite`, `base:explosions/pipe_bomb`, ...) and impact effects (`base:explosions/shotgun`, `base:explosions/player_impact_headshot`, ...) |
 | `BR.world.players_near(center, radius)` | `{ player, character, distance }` for each living character in range, nearest first |
 
 Vectors are `{x, y, z}` in world units (X and Y match brick grid units); the direction needn't
@@ -1728,8 +1717,8 @@ transaction, the change a player's tools make, so clients see it; turn physics o
 (`tx.physics(e, false)`). Returns `m` with `m:stop()`, `m:pause()`, `m:resume()`,
 `m.position`.
 
-**Bot behaviours.** `BR.bot.patrol(ps, points, opts?)` walks a round again and again (`wait` at
-each point, `pathfind = true` to go around walls); `BR.bot.follow(ps, target, opts?)` keeps within
+**Bot behaviours.** `BR.bot.patrol(ps, points, opts?)` walks a round again and again, in straight
+lines (`wait` at each point); `BR.bot.follow(ps, target, opts?)` keeps within
 `distance` (150) of another player or bot. Both return a stop function.
 
 **Cameras.** `BR.player.fade(ps, from, to, seconds, color?, opts?)` fades the screen (alpha 0 to 1,
@@ -1878,7 +1867,7 @@ called don't count) and `BR.npc.on_death(fn)` (with the death event's info). `BR
 leaves out destroyed ones.
 
 **Item and seat events.** `BR.event.on("equip", fn)` gets `{ character, item, previous }` when a
-player's item in hand changes (class names, nil for none); `"seat"` gets `{ character, brick,
+player's item in hand changes (content IDs as `BR.player.inventory` gives them, nil for none); `"seat"` gets `{ character, brick,
 active }` when they sit in or leave a seat. Both are polled with the movement events (0.1 s).
 Equip was tested with a bot; seats are on the checklist (a bot's interaction didn't seat it).
 
@@ -2135,6 +2124,8 @@ one is an opaque struct, use the raw path:
 |--|--|
 | `BR.raw.call(target, class, fn, args)` | `args` maps param names to bytes; returns a table of each param's bytes after the call. `class` is a Brickadia class or `"Package.Class"` (`"Engine.KismetStringLibrary"`) |
 | `BR.raw.ptr(obj)` / `BR.raw.obj(bytes)` | a UObject as 8 pointer bytes and back |
+| `BR.raw.weak(bytes)` | the object a weak pointer's 8 bytes name (a `WeakObjectProperty` field), nil once it is gone |
+| `BR.raw.wirestring(bytes)` | a returned WireString's text (EA4 returns most text this way) |
 | `BR.raw.bool`, `BR.raw.i32`, `BR.raw.ivec(x, y, z)` | small codecs |
 | `BR.raw.fstring(bytes)` / `BR.raw.ftext(bytes)` | decode FString / FText bytes to UTF-8 |
 | `BR.raw.new_fstring(text)` | FString bytes for `text`, its buffer on the game heap (for a parameter the engine frees) |
@@ -2146,9 +2137,10 @@ Under it are the native helpers every mod has (from the BrickadiaBridge C++ mod)
 |--|--|
 | `__fn_layout(path)` | a UFunction's parameter offsets and sizes |
 | `__raw_call(target, path, bytes)` | call it with a raw parameter buffer; returns the buffer after the call |
-| `__addr(obj)` / `__obj(addr)` | UObject to address and back |
+| `__addr(obj)` / `__obj(addr)` | UObject to address and back; `__obj` raises an error for an address that isn't a live object |
+| `__weak_obj(bytes)` | the object a weak pointer's 8 bytes (a `WeakObjectProperty` field) name, or nil once it is gone |
 | `__fname(text)` | an FName as an integer |
-| `__peek(addr, len)` | read memory |
+| `__peek(addr, len)` | read memory; an error for memory that isn't readable |
 | `__alloc(bytes)` / `__free(addr)` | scratch memory the engine only reads during a call |
 | `__game_alloc(bytes)` | memory in the game's heap (GMalloc), for things the engine takes over and frees |
 | `__game_free(addr)` | free game-heap memory: `__game_alloc` blocks, or an engine container's old buffer |
@@ -2156,6 +2148,7 @@ Under it are the native helpers every mod has (from the BrickadiaBridge C++ mod)
 | `__on_call(path, fn)` | raw ProcessEvent hook (`BR.event.hook` wraps it) |
 | `__on_tick(fn)` | `fn(deltaSeconds)` every engine tick (`BR.event.tick` wraps it) |
 | `__component_data(handle)` | address of a component's data from its 8-byte handle, or nil |
+| `__port_maps()` | the offsets of a component type object's input and output port maps, read from the game's code |
 | `__bridge_listen(name, fn)` / `__bridge_send(conn, line)` | the omegga socket ([interop.md](interop.md#transport)) |
 
 Raw-call buffers are never destructed: FString and TArray results leak a little memory per
@@ -2168,5 +2161,7 @@ local lib = StaticFindObject("/Script/Brickadia.Default__BRLuauBrickLibrary")
 local b, g, r, a = string.byte(BR.raw.call(lib, "BRLuauBrickLibrary", "GetColor", { Self = handle }).ReturnValue, 1, 4)
 ```
 
-`__peek` and a wrong layout can crash the server; test new calls on a scratch server
+`__poke`, a raw call with a wrong layout, or calling a UFunction with a WireString or other
+unreflected struct parameter straight from UE4SS (`obj:Function(...)`) can crash the server;
+test new calls on a scratch server
 ([exploring.md](exploring.md)).

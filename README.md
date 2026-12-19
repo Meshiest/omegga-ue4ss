@@ -1,10 +1,11 @@
 # omegga-ue4ss
 
-Runs the Brickadia Linux dedicated server under [UE4SS](https://github.com/UE4SS-RE/RE-UE4SS),
-as an [omegga](https://github.com/brickadia-community/omegga) plugin. You get Lua and C++ mods
-on a headless server, plus a way for omegga plugins to talk to them.
+Runs the Brickadia dedicated server, on Linux or Windows, under
+[UE4SS](https://github.com/UE4SS-RE/RE-UE4SS), as an
+[omegga](https://github.com/brickadia-community/omegga) plugin. You get Lua and C++ mods on a
+headless server, plus a way for omegga plugins to talk to them.
 
-Needs omegga 1.23 or newer
+Needs omegga 1.24 or newer
 
 ## Install
 
@@ -17,11 +18,19 @@ Then restart the server. Reloading the plugin doesn't relaunch the game.
 Installing or updating the plugin (its `setup.sh`) downloads the two native binaries built from
 its own source, UE4SS and the BrickadiaBridge mod, from this repo's `runtime` release. Each is
 fetched on its own and only when the source needs a different build, so an update that changes
-only the mod downloads only the mod, and both are installed together or not at all. A server
-start doesn't touch the network: it uses what's in `runtime/`, and warns if those binaries were
-built from other source (an update installed before CI had published its build; run `setup.sh`
-again). `RUNTIME_BASE_URL` points `setup.sh` at another host. You can also build both with
+only the mod downloads only the mod, and both are installed together or not at all. Each asset
+has a `<asset>.sha256` next to it (`sha256sum` output), and a download that doesn't match it, or
+has none, installs nothing. A server start doesn't touch the network: it uses what's in
+`runtime/`, and warns if those binaries were built from other source (an update installed
+before CI had published its build; run `setup.sh` again). `RUNTIME_BASE_URL` points `setup.sh`
+at another host, which must serve the `.sha256` files too. You can also build both with
 `native/build.sh`; the plugin then uses `runtime/` as it is until you delete it.
+
+The assets are named by platform and content key (`PLATFORMS` in `src/runtime-keys.ts`):
+`libUE4SS-<key>.so` and `BrickadiaBridge-<key>.so` for Linux, and `UE4SS-win64-<key>.dll`,
+`dwmapi-win64-<key>.dll` (the proxy that loads UE4SS into the server) and
+`BrickadiaBridge-win64-<key>.dll` for Windows. The release has no Windows builds yet; on
+Windows `setup.sh` says so and the server starts without UE4SS.
 
 Put mods in `data/Mods/`, the same as any UE4SS install (`mods.txt`, or an `enabled.txt` in
 each mod). Other omegga plugins can ship UE4SS mods in their own `mods/` folder and they get
@@ -37,16 +46,56 @@ Before omegga launches the game, the plugin:
    them up if a game update moved something (report in `data/UE4SS/signatures.txt`),
 3. marks `data/UE4SS/` ready for that binary.
 
-omegga then starts the game through `bin/launch.sh`. If anything didn't check out (no runtime,
-a signature it couldn't find, the binary changed since), the game starts without UE4SS. The
-server always comes up.
+On Linux omegga then starts the game through `bin/launch.sh`. If anything didn't check out (no
+runtime, a signature it couldn't find, the binary changed since), the game starts without UE4SS.
+The server always comes up. Windows works differently; see [Windows](#windows).
 
 Crash reporting is turned off on every start with Brickadia's
 `-AllowCustomArchivesAndDisableCrashReporterForVersion=CL<changelist>` switch, so a modded
-server's crashes don't end up with Brickadia. The changelist has to match the binary, so the
-plugin reads it from the binary each time. The game confirms it in its log with
+server's crashes don't end up with Brickadia. The plugin asks omegga for it (`crashReports: false`
+in doc.json's `launch`), and omegga reads the changelist from the exact binary it starts. The game confirms it in its log with
 `Custom archives ENABLED and crash reporting DISABLED for this session`. The same switch also
 lets unsigned pak files load.
+
+## Windows
+
+omegga starts the Windows server exe itself, with no wrapper. UE4SS gets in through a
+`dwmapi.dll` proxy that the plugin writes next to `BrickadiaServer-Win64-Shipping.exe`, in the
+game install (for omegga's Steam installs, under `%LOCALAPPDATA%\omegga\steam_installs\`). The
+exe imports `dwmapi.dll`, so the proxy loads with it and forwards to the system's copy. It loads
+UE4SS only when the game's environment has `OMEGGA_UE4SS_DIR` (which this plugin's `doc.json`
+sets to `data/UE4SS`) and that folder holds a `UE4SS.dll`. It never shows a dialog.
+
+That one file is shared by every server started from the same install:
+
+- A server without this plugin loads the proxy too, finds no `OMEGGA_UE4SS_DIR`, and runs as
+  if it weren't there.
+- When a plugin update brings a different proxy while another server of that install runs, the
+  running one has the old file loaded, so it stays (with a warning) and is replaced on a start
+  when no server of that install runs. The same goes for `UE4SS.dll` and the bridge's
+  `main.dll`: a loaded DLL is never replaced.
+- To take it out, delete `dwmapi.dll` next to the exe while no server of that install runs.
+
+The start check works on the exe omegga is about to launch: every signature in
+`overlay/windows/UE4SS_Signatures/` must resolve to exactly one function entry (from the exe's
+`.pdata`), or for GMalloc and GUObjectArray to one global however many places use it. The report
+goes to `data/UE4SS/signatures.txt`. With no wrapper to check anything at launch,
+`data/UE4SS/UE4SS.dll` itself is the switch: the plugin removes it first, and puts it back only
+when the runtime is complete and every signature checked out for that exe (size and time, also
+written to `data/UE4SS/ready`). Otherwise the proxy finds no `UE4SS.dll` and the game starts
+without UE4SS, and omegga's log says which signature needs replacing.
+
+What differs from Linux:
+
+| | Linux | Windows |
+|---|---|---|
+| How UE4SS loads | `bin/launch.sh` preloads `libUE4SS.so` | the `dwmapi.dll` proxy next to the exe |
+| Start check | AOB plus an independent anchor; a moved signature is pinned to the anchor's address | AOB only; a moved signature turns UE4SS off until the overlay has a new one |
+| Virtual functions | exact offsets from `VTableOffsets.linux.ini`, checked on start | UE4SS's `VTableLayout.ini` |
+| Bridge | Unix socket `data/UE4SS/bridge.sock` | named pipe `\\.\pipe\omegga-ue4ss-<hash>` (see [docs/windows.md](docs/windows.md)) |
+| Crash reports | omegga adds Brickadia's switch on every start | the same |
+
+More in [docs/windows.md](docs/windows.md).
 
 ## Using it from other plugins
 
@@ -63,6 +112,8 @@ player events (chat, deaths, clicks, building), entities, raycasts and so on. Ed
 UE4SS generates on the server ([docs/lua-api.md](docs/lua-api.md#editor-completion)).
 [docs/README.md](docs/README.md) is the place to start, and
 [examples/interop-demo](examples/interop-demo) is a small working plugin with its own mod.
+[examples/luau-natives](examples/luau-natives) shows a Brickadia mod calling UE4SS Lua natives
+from the game's own Luau ([docs/luau.md](docs/luau.md)).
 
 ## What mods can do
 
@@ -107,8 +158,7 @@ they see arrives through the game's own replication.
 **Bots and AI**
 
 - Bots that are full players (name, avatar, tools, building, chat), driven from Lua:
-  walking, following, pathfinding over bricks, aiming and firing (`BR.bot`, `BR.nav`,
-  `BR.act`).
+  walking, following, aiming and firing (`BR.bot`, `BR.act`).
 - The game's own NPCs from Bot Spawn bricks (`BR.npc`).
 
 **Mod plumbing**
@@ -134,19 +184,20 @@ character's size and a grid's scale don't replicate, and a decal's material stay
 | Path | What |
 |------|------|
 | `doc.json` | plugin manifest, with the `launch` block |
-| `bin/launch.sh` | starts the game with UE4SS when it's ready for that binary, without it otherwise |
+| `bin/launch.sh` | Linux: starts the game with UE4SS when it's ready for that binary, without it otherwise |
 | `bin/run_ue4ss.sh` | the Linux port's preload launcher |
 | `omegga.main.ts` | the plugin |
-| `src/` | setup, signature checks, the socket client |
+| `src/` | setup, signature checks (ELF on Linux, `pe.ts` on Windows), the socket and pipe client |
 | `tools/` | not part of the plugin: dev CLIs (verify, acceptance, dumpq, built by `build:dev`), and `fetch-runtime.ts` and `runtime-keys.ts`, which `setup.sh` and CI run with Node's type stripping (checked by `tsconfig.tools.json`) |
 | `test/` | unit tests |
-| `overlay/` | signatures, memory layouts and the settings template |
+| `overlay/` | Linux signatures, memory layouts and the settings template; `overlay/windows/` has the Windows ones |
 | `mods/BrickadiaBridge/` | the bridge mod: Lua `exec`, plus the C++ half that owns the socket and the raw-call helpers |
 | `lua/omegga/` | shared Lua libraries, copied to `data/Mods/shared/omegga/` |
 | `types/` | Lua Language Server annotations: `omegga.lua` for the plugin's API, `ue4ss.lua` from UE4SS |
 | `examples/interop-demo/` | example plugin with a mod |
+| `examples/luau-natives/` | example plugin whose Brickadia mod calls UE4SS Lua natives |
 | `docs/` | how it all works, the Lua API, and notes on Brickadia's internals |
-| `native/` | C++ mod source, patches to the Linux port, and `build.sh` |
+| `native/` | C++ mod source, patches to the Linux port, `build.sh`, and the `build.ps1` stub for Windows |
 
 ## Development
 
@@ -155,14 +206,21 @@ npm install
 npm run typecheck                                        # the plugin's types, against the omegga.d.ts omegga copies in on load
 npm test                                                 # unit tests
 GAME_BINARY=<BrickadiaServer-Linux-Shipping> npm test    # also check signatures against a real binary
-npm run verify -- <BrickadiaServer-Linux-Shipping>       # signature report for one build
+GAME_BINARY_WIN=<BrickadiaServer-Win64-Shipping.exe> npm test   # the same for the Windows overlay
+npm run verify -- <BrickadiaServer-Linux-Shipping>       # signature report for one build (or the .exe)
 native/build.sh                                          # build UE4SS and the bridge mod into runtime/
-npm run acceptance                                       # end-to-end checks against a running server
+npm run acceptance                                       # end-to-end checks against a running server (from omegga's dir)
 npm run dumpq -- data/UE4SS/UE4SS_ObjectDump.txt '^BRLuauGridLibrary$'   # look up API signatures
 ```
 
 After a game update, run `npm run verify` on the new binary. A `corrected` row still works,
-but it means the signature in `overlay/UE4SS_Signatures/` is worth refreshing.
+but it means the signature in `overlay/UE4SS_Signatures/` is worth refreshing. On Windows any
+row that isn't `verified` keeps UE4SS off until `overlay/windows/UE4SS_Signatures/` has a new
+signature.
+
+`npm run acceptance` works the same on both systems: run it from the omegga directory and it
+finds the bridge from `data/` (on Windows it derives the pipe name from the same path), or pass
+the `OMEGGA_UE4SS_SOCKET` value or the pipe name. It needs the BrickadiaBridge mod loaded.
 
 ### Building the native runtime yourself
 
@@ -187,9 +245,12 @@ published builds.
 
 ### CI
 
-CI (`.github/workflows/ci.yml`) runs the tests on every push. On `main` it builds whichever of the two binaries the `runtime` release doesn't have for this source (keys in
-`src/runtime-keys.ts`) and uploads it; a mod-only change rebuilds only the mod, on a cached
-UE4SS build. It needs a `GH_REPO_SSH` secret, because the Linux UEPseudo fork is Epic-gated.
+CI (`.github/workflows/ci.yml`) runs the tests on every push, on Linux and Windows. On `main` it builds whichever binaries the `runtime` release doesn't have for this source (keys in
+`src/runtime-keys.ts`) and uploads each with its `.sha256`; a mod-only change rebuilds only the
+mod, on a cached UE4SS build. The `runtime-windows` job does the same for win64 through
+`native/build.ps1`, which is a stub that fails until the Windows build is written. The keys hash
+the bytes under `native/`, so `.gitattributes` checks text out with LF on every system. It
+needs a `GH_REPO_SSH` secret, because the Linux UEPseudo fork is Epic-gated.
 Signature checks against the game binary only run locally; the binary can't be redistributed.
 
 ## Known gaps

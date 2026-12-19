@@ -1,19 +1,21 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { Bridge, type InteropHost } from '../src/bridge';
+import { Bridge, bridgeAddress, type InteropHost } from '../src/bridge';
 import { buildChangelist } from '../src/version';
+import { scratchDir } from './scratch';
 
 /**
  * Plays the game side of the socket: the C++ mod plus Lua. `onLine` sees each
- * `<target>\t<json>` line a client sends; `send` writes a line back.
+ * `<target>\t<json>` line a client sends; `send` writes a line back. It
+ * listens where the mod would for that OMEGGA_UE4SS_SOCKET value: the socket
+ * file on Linux, the named pipe derived from it on Windows.
  */
 async function fakeGame(onLine: (target: string, message: Record<string, unknown>, send: (m: object) => void) => void) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omegga-ue4ss-'));
-  const sock = path.join(dir, 'bridge.sock');
+  const dir = scratchDir('interop-');
+  const sock = bridgeAddress(path.join(dir, 'bridge.sock'));
   const clients = new Set<net.Socket>();
   const server = net.createServer(c => {
     clients.add(c);
@@ -100,7 +102,7 @@ test('events, calls from Lua, and calls into the mod that registered a handler',
 });
 
 test('failures resolve instead of throwing', async () => {
-  const missing = new Bridge(path.join(os.tmpdir(), 'omegga-ue4ss-no-such.sock'));
+  const missing = new Bridge(bridgeAddress(path.join(scratchDir('missing-'), 'no-such.sock')));
   const r = await missing.exec('1');
   assert.equal(r.ok, false);
 
@@ -114,6 +116,31 @@ test('failures resolve instead of throwing', async () => {
   assert.deepEqual(await bridge.exec('slow', 50), { ok: false, error: 'the bridge did not answer in 50 ms' });
   bridge.close();
   game.close();
+});
+
+test('10,000 round trips arrive complete and in order', async () => {
+  const seen: number[] = [];
+  const game = await fakeGame((_target, m, send) => {
+    seen.push(Number(m.lua));
+    send({ t: 'result', id: m.id, ok: true, result: Number(m.lua) * 2 });
+  });
+  const bridge = new Bridge(game.sock);
+  const n = 10_000;
+  const replies = await Promise.all(Array.from({ length: n }, (_, i) => bridge.exec(String(i))));
+  assert.deepEqual(seen, Array.from({ length: n }, (_, i) => i));
+  assert.ok(replies.every((r, i) => r.ok && r.result === i * 2));
+  bridge.close();
+  game.close();
+});
+
+test('the Windows pipe is named after the exact OMEGGA_UE4SS_SOCKET value', () => {
+  // omegga expands ${dataDir}/UE4SS/bridge.sock as text, so the value mixes separators
+  const value = String.raw`C:\srv\data/UE4SS/bridge.sock`;
+  const pipe = String.raw`\\.\pipe\omegga-ue4ss-6a94ac2e5f23a112`;
+  assert.equal(bridgeAddress(value, 'win32'), pipe);
+  assert.notEqual(bridgeAddress(String.raw`C:\srv\data\UE4SS\bridge.sock`, 'win32'), pipe);
+  assert.equal(bridgeAddress(pipe, 'win32'), pipe);
+  assert.equal(bridgeAddress('/srv/data/UE4SS/bridge.sock', 'linux'), '/srv/data/UE4SS/bridge.sock');
 });
 
 test('reads the build changelist stamp', () => {

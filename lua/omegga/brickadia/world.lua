@@ -173,19 +173,46 @@ world.TRACE_TARGETS = {
     Projectile = 128, Water = 256, WorldDynamic = 512, WorldStatic = 1024, All = 2047,
 }
 
--- BRLuauTraceHit: Entity (UObject*) +0, Brick (BrickHandle) +8, Position +0x10,
--- Normal +0x28 (FVector, doubles), Distance +0x40
+-- A struct's reflected fields as { name = { offset, kind } }, kind being the
+-- property class ("WeakObjectProperty", "StructProperty", ...). The trace
+-- structs gain fields between builds (EA4 added Terrain and made the actor
+-- fields weak), so their layouts come from here, not from fixed offsets.
+local struct_layouts = {}
+local function struct_layout(name)
+    local l = struct_layouts[name]
+    if l then return l end
+    local st = StaticFindObject(I.SCRIPT .. name)
+    assert(st and st:IsValid(), "no struct " .. name)
+    l = {}
+    I.each_field(st, function(p)
+        l[p:GetFName():ToString()] = { offset = p:GetOffset_Internal(), kind = p:GetClass():GetFName():ToString() }
+    end)
+    struct_layouts[name] = l
+    return l
+end
+
+-- an actor field of a returned struct: a weak pointer (EA4) or a plain UObject*
+local function actor_at(bytes, f)
+    if not f then return nil end
+    local raw8 = bytes:sub(f.offset + 1, f.offset + 8)
+    local obj
+    if f.kind == "WeakObjectProperty" then obj = __weak_obj(raw8) else obj = BR.raw.obj(raw8) end
+    return obj and obj:IsValid() and obj or nil
+end
+
 local function trace_hit(bytes)
-    local entity = BR.raw.obj(bytes:sub(1, 8))
-    local brick = bytes:sub(9, 16)
-    local px, py, pz = string.unpack("<ddd", bytes, 0x10 + 1)
-    local nx, ny, nz = string.unpack("<ddd", bytes, 0x28 + 1)
+    local l = struct_layout("BRLuauTraceHit")
+    assert(l.Brick and l.Position and l.Normal and l.Distance, "BRLuauTraceHit's layout changed")
+    local brick = bytes:sub(l.Brick.offset + 1, l.Brick.offset + 8)
+    local px, py, pz = string.unpack("<ddd", bytes, l.Position.offset + 1)
+    local nx, ny, nz = string.unpack("<ddd", bytes, l.Normal.offset + 1)
     return {
         position = { px, py, pz },
         normal = { nx, ny, nz },
-        distance = (string.unpack("<d", bytes, 0x40 + 1)),
+        distance = (string.unpack("<d", bytes, l.Distance.offset + 1)),
         brick = BR.brick.valid(brick) and brick or nil,
-        entity = entity and entity:IsValid() and entity or nil,
+        entity = actor_at(bytes, l.Entity),
+        terrain = actor_at(bytes, l.Terrain),
     }
 end
 
@@ -202,7 +229,8 @@ end
 --- direction need not be normalised). opts: distance (default 100000), channel
 --- and targets (names from BR.world.TRACE_CHANNEL / BR.world.TRACE_TARGETS or numbers;
 --- default Visibility / All), complex. Returns nil for no hit, or { position,
---- normal, distance, brick = handle or nil, entity = actor or nil }.
+--- normal, distance, brick = handle or nil, entity = actor or nil, terrain =
+--- terrain actor or nil }.
 function world.raycast(origin, direction, opts)
     local channel, targets, distance, complex = trace_opts(opts)
     local r = BR.raw.call(cdo("BRLuauWorldLibrary"), "BRLuauWorldLibrary", "Raycast", {
@@ -235,21 +263,23 @@ function world.sweep(origin, direction, radius, opts)
     return trace_hit(r.OutHit)
 end
 
--- BRLuauOverlap: Entity (AActor*) +0, Grid (ABrickGridActor*) +8; an actor
--- touching through several components appears once per component
-local OVERLAP_SIZE = 0x10
-
+-- BRLuauOverlap: Entity and Grid, weak pointers in EA4 (an actor touching
+-- through several components appears once per component)
 local function overlaps(array)
+    local l = struct_layout("BRLuauOverlap")
+    assert(l.Entity and l.Grid, "BRLuauOverlap's layout changed")
+    local size = math.max(l.Entity.offset, l.Grid.offset) + 8
     local data, num = string.unpack("<I8i4", array)
     local out, seen = {}, {}
     for i = 0, num - 1 do
-        local e, g = string.unpack("<I8I8", __peek(data + i * OVERLAP_SIZE, OVERLAP_SIZE))
-        local key = e ~= 0 and e or g
-        if key ~= 0 and not seen[key] then
-            seen[key] = true
-            local actor = __obj(key)
-            if actor and actor:IsValid() then
-                out[#out + 1] = { actor = actor, grid = g ~= 0 and __obj(g) or nil }
+        local bytes = __peek(data + i * size, size)
+        local actor = actor_at(bytes, l.Entity) or actor_at(bytes, l.Grid)
+        local grid = actor_at(bytes, l.Grid)
+        if actor then
+            local key = __addr(actor)
+            if not seen[key] then
+                seen[key] = true
+                out[#out + 1] = { actor = actor, grid = grid }
             end
         end
     end
@@ -306,48 +336,35 @@ function world.players_near(center, radius)
     return out
 end
 
--- Explosions. Explode wants an explosion class's full path; they are found by
--- name once (every subclass of BRWeaponExplosion: the weapons' explosions and
--- the generic impact effects).
-local explosion_paths
+-- Explosions. EA4's Explode takes an explosion's content ID
+-- ("base:explosions/rocket"); the IDs come from the content library, once.
+local function explosions() return I.content_list("Explosions") end
 
-local function explosions()
-    if explosion_paths then return explosion_paths end
-    local base = StaticFindObject("/Script/Brickadia.BRWeaponExplosion")
-    local class = StaticFindObject("/Script/CoreUObject.Class")
-    explosion_paths = {}
-    ForEachUObject(function(o)
-        if o:IsA(class) and o:IsChildOf(base) and o ~= base then
-            -- the full name is "<Class type> <path>"
-            local name, path = o:GetFName():ToString(), o:GetFullName():match("^%S+ (.*)$")
-            explosion_paths[(name:gsub("_C$", ""))] = path
-        end
-    end)
-    return explosion_paths
-end
-
---- The explosion kinds BR.world.explode takes, sorted ("BP_Rocket_Explosion",
---- "BP_Dynamite_Explosion", "Explosion_Shotgun", ...).
+--- The explosion kinds BR.world.explode takes, sorted: content IDs
+--- ("base:explosions/rocket", "base:explosions/dynamite", ...).
 function world.explosion_kinds()
     local out = {}
-    for name in pairs(explosions()) do out[#out + 1] = name end
+    for id in pairs(explosions()) do out[#out + 1] = id end
     table.sort(out)
     return out
 end
 
 --- Set off an explosion at `position` ({x, y, z}): its effect, sound and
---- damage, as the weapon's would. opts: kind (default "BP_Rocket_Explosion"),
---- normal ({x, y, z}, the surface it faces; default up), scale (default 1),
---- damage (a multiplier, default 1; 0 for show only), projectiles (whether it
---- throws its shrapnel). Returns whether the game set it off.
+--- damage, as the weapon's would. opts: kind (a content ID from
+--- BR.world.explosion_kinds, or its last part, "rocket"; default
+--- "base:explosions/rocket"), normal ({x, y, z}, the surface it faces; default
+--- up), scale (default 1), damage (a multiplier, default 1; 0 for show only),
+--- projectiles (whether it throws its shrapnel). Returns whether the game set
+--- it off.
 function world.explode(position, opts)
     opts = opts or {}
-    local kind = opts.kind or "BP_Rocket_Explosion"
-    local path = explosions()[kind] or error("no explosion " .. tostring(kind) .. " (BR.world.explosion_kinds lists them)", 2)
+    local kind = opts.kind or "base:explosions/rocket"
+    if type(kind) == "string" then kind = I.content_name("explosions", kind) end
+    if not explosions()[kind] then error("no explosion " .. tostring(kind) .. " (BR.world.explosion_kinds lists them)", 2) end
     local n, sc = opts.normal or { 0, 0, 1 }, opts.scale or 1
-    local r = BR.raw.call(cdo("BRLuauWorldLibrary"), "BRLuauWorldLibrary", "Explode", {
-        WorldContextObject = BR.raw.ptr(world.context()),
-        ExplosionClass = BR.raw.new_fstring(path),
+    local r = BR.raw.call(cdo("BRLuauDeveloperLibrary"), "BRLuauDeveloperLibrary", "Explode", {
+        World = BR.raw.ptr(world.context()),
+        ExplosionId = I.wirestring(kind),
         Location = string.pack("<ddd", position[1], position[2], position[3]),
         Normal = string.pack("<ddd", n[1], n[2], n[3]),
         Scale = string.pack("<ddd", sc, sc, sc),

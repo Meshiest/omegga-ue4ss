@@ -1,6 +1,6 @@
 # Built through the UE4SS tree: pass -DUE4SS_EXTRA_CPPMODS=<this dir> when configuring it.
 # UE4SS loads Mods/BrickadiaBridge/dlls/main.so.
-add_library(BrickadiaBridge SHARED src/main.cpp src/socket.cpp src/allocator.cpp)
+add_library(BrickadiaBridge SHARED src/main.cpp src/socket.cpp src/luau.cpp src/allocator.cpp)
 target_link_libraries(BrickadiaBridge PRIVATE UE4SS)
 # The server exports operator new/delete (backed by snmalloc) and libUE4SS.so re-exports
 # its static libstdc++ ones, so an undefined reference here binds to the game's at run

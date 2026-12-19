@@ -1,4 +1,5 @@
 {
   "formatVersion": 1,
-  "omeggaVersion": ">=1.23.0"
+  "omeggaVersion": ">=1.24.0",
+  "os": ["linux", "windows"]
 }

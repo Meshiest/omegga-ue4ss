@@ -1,0 +1,18 @@
+# Check text out with LF on every system. The runtime keys (src/runtime-keys.ts)
+# hash the bytes under native/, and a CRLF checkout (git's default on Windows,
+# CI runners included) would compute keys that no published build has.
+* text=auto eol=lf
+
+# applied to upstream files as they are, so never converted
+*.patch -text
+# committed with CRLF; kept byte-for-byte
+overlay/VTableLayout.ini -text
+overlay/windows/VTableLayout.ini -text
+
+*.so binary
+*.dll binary
+*.exe binary
+*.pdb binary
+*.zip binary
+*.png binary
+*.jpg binary

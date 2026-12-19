@@ -12,6 +12,37 @@ local function cdo(class)
     return obj
 end
 
+-- FNames compare without case, and one prints as it was first spelled in that
+-- build, so a field can be ElementID on one system and ElementId on another.
+-- Tables keyed by property names (a function's parameter layout, a struct
+-- UE4SS returned) find a key in any case through this.
+local function any_case(t)
+    local lower
+    return setmetatable(t, {
+        __index = function(_, k)
+            if type(k) ~= "string" then return nil end
+            if not lower then
+                lower = {}
+                for n, v in pairs(t) do
+                    if type(n) == "string" then lower[n:lower()] = v end
+                end
+            end
+            return lower[k:lower()]
+        end,
+    })
+end
+
+-- a struct field in any case (see any_case); `s` is the table UE4SS returned
+local function field(s, name)
+    if s == nil then return nil end
+    local v = s[name]
+    if v ~= nil then return v end
+    local want = name:lower()
+    for k, x in pairs(s) do
+        if type(k) == "string" and k:lower() == want then return x end
+    end
+end
+
 local layouts = {}
 
 local function layout(path)
@@ -19,6 +50,7 @@ local function layout(path)
     if not l then
         l = __fn_layout(path)
         assert(l, "no UFunction " .. path)
+        l = any_case(l)
         layouts[path] = l
     end
     return l
@@ -64,7 +96,12 @@ local function str(v)
     return v:ToString()
 end
 
+-- The game can read through the argument without checking it, so a nil or
+-- stale object gets the null result without making the call.
 local function player_lib(fn, obj)
+    if not obj or not obj:IsValid() then
+        return string.rep("\0", layout(SCRIPT .. "BRLuauPlayerLibrary:" .. fn).ReturnValue.size)
+    end
     return BR.raw.call(cdo("BRLuauPlayerLibrary"), "BRLuauPlayerLibrary", fn, { Self = BR.raw.ptr(obj) }).ReturnValue
 end
 
@@ -138,25 +175,36 @@ end
 
 local VAR = "BrickComponentType_Var"
 
--- BrickTransactionReport: 34 int32 counters, then CustomReportLines (TArray)
-local REPORT_FIELDS = {
-    "BricksPlaced", "BricksDeleted", "BricksChanged", "BricksBlocked", "BricksSkipped", "BricksUntrusted",
-    "BricksNotFound", "BricksInvalid", "ComponentsAttached", "ComponentsDetached", "ComponentsChanged",
-    "ComponentsQuotaExceeded", "ComponentsUnattachable", "ComponentsUndetachable", "ComponentsSkipped",
-    "ComponentsNotFound", "ComponentsInvalid", "ComponentsRestricted", "WiresConnected", "WiresDisconnected",
-    "WiresUnconnectable", "WiresUndisconnectable", "WiresSkipped", "WiresNotFound", "WiresInvalid",
-    "EntitiesPlaced", "EntitiesDeleted", "EntitiesChanged", "EntitiesBlocked", "EntitiesSkipped",
-    "EntitiesUntrusted", "EntitiesNotFound", "EntitiesInvalid", "EntitiesOverQuota",
-}
-I.REPORT_COUNTERS_SIZE = #REPORT_FIELDS * 4
+-- BrickTransactionReport: int32 Num<Counter> fields, then CustomReportLines (a
+-- TArray of FText). The offsets come from reflection because builds move them.
+local report_layout
+function I.report_layout()
+    if report_layout then return report_layout end
+    local st = StaticFindObject(SCRIPT .. "BrickTransactionReport")
+    assert(st and st:IsValid(), "no BrickTransactionReport struct")
+    local counters, first, lines = {}, math.huge, nil
+    st:ForEachProperty(function(p)
+        local name, off = p:GetFName():ToString(), p:GetOffset_Internal()
+        if name == "CustomReportLines" then
+            lines = off
+        elseif p:GetClass():GetFName():ToString() == "IntProperty" then
+            counters[#counters + 1] = { name = (name:gsub("^Num", "")), offset = off }
+            first = math.min(first, off)
+        end
+    end)
+    assert(lines and #counters > 0, "BrickTransactionReport's layout changed")
+    -- counters: the byte range holding them; size: through the lines array
+    report_layout = { counters = counters, first = first, lines = lines, size = lines + 0x10 }
+    return report_layout
+end
 
 --- A BrickTransactionReport's bytes as { <counter> = n, lines = { text } }.
 function I.decode_report(bytes)
-    local counts = { string.unpack("<" .. string.rep("i4", #REPORT_FIELDS), bytes) }
+    local l = I.report_layout()
     local report = {}
-    for i, n in ipairs(REPORT_FIELDS) do report[n] = counts[i] end
+    for _, c in ipairs(l.counters) do report[c.name] = string.unpack("<i4", bytes, c.offset + 1) end
     -- refusals that have no counter (admin gates, for one) only show up here
-    local data, num = string.unpack("<I8i4", bytes, I.REPORT_COUNTERS_SIZE + 1)
+    local data, num = string.unpack("<I8i4", bytes, l.lines + 1)
     local lines = {}
     for i = 0, num - 1 do lines[#lines + 1] = BR.raw.ftext(__peek(data + i * 0x10, 0x10)) end
     report.lines = lines
@@ -220,6 +268,21 @@ function I.alive(o)
     return (flags & GARBAGE) == 0
 end
 
+-- An object's address with its index in the object array and its name, whose
+-- number no other object has (UObjectBase: InternalIndex at 0xC, ClassPrivate
+-- at 0x10, NamePrivate at 0x18), read as plain memory. A new object can take a
+-- destroyed one's address; this tells them apart.
+function I.object_key(o)
+    local a = __addr(o)
+    return a .. " " .. __peek(a + 0xC, 0x14)
+end
+
+-- PlayerStates of bots BR.bot.remove took out, by I.object_key. The game drops
+-- them a tick or two later and they still look present until then. In _G so a
+-- BR_RELOAD keeps them.
+_G.BR_REMOVED_BOTS = _G.BR_REMOVED_BOTS or {}
+I.removed_bots = _G.BR_REMOVED_BOTS
+
 function I.report(where, err)
     print("[BR error] " .. where .. ": " .. tostring(err) .. "\n")
 end
@@ -259,9 +322,83 @@ function I.call(kind, fn, ...)
     return table.unpack(r, 1, r.n)
 end
 
+-- Content. In EA4 weapons, items, pickups and explosions are content classes
+-- (BRContentClass, "base-weapons+pistol") named by content ID
+-- ("base:weapons/pistol"), not Blueprints. Older names still resolve: a short
+-- name ("Pistol", "AssaultRifle", "Ammo_Light") or a Blueprint-style one
+-- ("Weapon_Pistol", "BP_ItemPickup_Pistol_C") becomes the snake-case ID in the
+-- kind's folder of the base content.
+
+--- An object's content ID ("base:weapons/pistol"), or nil for one that isn't content.
+function I.content_id(obj)
+    if not obj or not obj:IsValid() then return nil end
+    local r = BR.raw.call(cdo("BRLuauAssetLibrary"), "BRLuauAssetLibrary", "GetAssetName", { Self = BR.raw.ptr(obj) })
+    local id = BR.raw.wirestring(r.ReturnValue)
+    return id ~= "" and id or nil
+end
+
+-- kind -> { [id] = class }, from BRLuauContentLibrary:GetAll<kind>
+local content_lists = {}
+function I.content_list(kind)
+    local list = content_lists[kind]
+    if list then return list end
+    list = {}
+    local lib = cdo("BRLuauContentLibrary")
+    local fn = "GetAll" .. kind
+    local f = StaticFindObject(SCRIPT .. "BRLuauContentLibrary:" .. fn)
+    assert(f and f:IsValid(), "no content list " .. kind)
+    for _, e in ipairs(lib[fn](lib)) do
+        local c = e:get()
+        local id = I.content_id(c)
+        if id then list[id] = c end
+    end
+    content_lists[kind] = list
+    return list
+end
+
+local LEGACY_PREFIXES = { "BP_ItemPickup_", "BP_Pickup_", "BP_Emote_", "Weapon_", "Item_", "BP_" }
+
+--- The content ID a name means for a kind whose base content lives in
+--- base:<folder>/: an ID as it is, else the name with its Blueprint prefix and
+--- _C dropped, in snake case.
+function I.content_name(folder, name)
+    if name:find(":", 1, true) then return name end
+    local short = name:gsub("_C$", "")
+    for _, p in ipairs(LEGACY_PREFIXES) do
+        if short:sub(1, #p) == p then short = short:sub(#p + 1); break end
+    end
+    short = short:gsub("(%l)(%u)", "%1_%2"):gsub("(%d)(%u)", "%1_%2"):gsub("__+", "_"):lower()
+    return "base:" .. folder .. "/" .. short
+end
+
+--- The class of kind `kind` ("Weapons", "Items", "Pickups", "Explosions") that
+--- `name` means (see I.content_name), or nil.
+function I.content(kind, folder, name)
+    return I.content_list(kind)[I.content_name(folder, name)]
+end
+
+--- A content class by its ID, for kinds the content library has no list of
+--- (emotes): it is the object /Memory/BRContent/<dir>.<package>-<folder>+<name>
+--- ("Emote", "base:emotes/wave" -> Emote.base-emotes+wave).
+function I.content_object(dir, id)
+    local package, rest = id:match("^([^:]+):(.+)$")
+    if not package then return nil end
+    local o = StaticFindObject("/Memory/BRContent/" .. dir .. "." .. package .. "-" .. rest:gsub("/", "+"))
+    if o and o:IsValid() then return o end
+end
+
+--- An item or pickup class's name as BR reports it: its content ID, or for a
+--- class that isn't content, its class name.
+function I.class_name(class)
+    if not class or not class:IsValid() then return nil end
+    return I.content_id(class) or class:GetFName():ToString()
+end
+
 I.SCRIPT = SCRIPT
 I.cdo = cdo
 I.layout = layout
+I.any_case = any_case
+I.field = field
 I.valid = valid
 I.wirestring = wirestring
 I.str = str

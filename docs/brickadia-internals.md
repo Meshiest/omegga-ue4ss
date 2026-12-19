@@ -34,7 +34,7 @@ UE4SS's `UObject:GetWorld()` returned a mis-wrapped object here, so don't use it
 | `BRLuauPortRef` | 8 | `u32` port FName comparison index (bit 31 set for an output) · `u16 FirstTypeIndex` · `u16 TypeCount` |
 | `WireValue` | 0x28 | payload at `+0x00`, `EWireKind` tag byte at `+0x20` |
 | `BRLuauTransaction` | 0x30 | `FString MergeTag` · `FString Description` · action recorder pointer `+0x20` · executed flag `+0x28` |
-| `BrickTransactionReport` | 0xB8 | 34 `int32` counters (placed, deleted, changed, blocked, skipped, untrusted, not found, invalid; the same for components, wires and entities), then `TArray CustomReportLines` |
+| `BrickTransactionReport` | 0xA0 | `int32` counters from `+0x04` (placed, deleted, changed, blocked, skipped, untrusted, not found, invalid; the same for components, wires and entities), then `TArray CustomReportLines` at `+0x90`. The layout moves between game builds, so `internal.lua` reads every offset from reflection (`I.report_layout`) |
 
 ### Port refs
 
@@ -44,9 +44,13 @@ type object) falls in `[FirstTypeIndex, FirstTypeIndex + TypeCount)`. A ref with
 index and a count of 1.
 
 The FName is the component's **property** name: `bInputA`, not a display name like "Input A".
-A component type keeps its ports in two sorted maps (a TArray of `{FName, descriptor}` pairs):
-inputs at `+0x180` (`BCSWireInputDescriptor`, 0xA8 bytes) and outputs at `+0x190`
-(`BCSWirePortDescriptor`). That is how `BR.component.ports` lists them.
+A component type keeps its ports in two dense maps (`{FName, descriptor}` elements, then Num and
+Max): inputs (`BCSWireInputDescriptor`, 0xA8 bytes) and outputs (`BCSWirePortDescriptor`, 0x50
+bytes). Struct sub-ports (`MoveTarget.X`) and fixed array elements (`MeshColors.0`, `MeshColors.0.R`)
+have their own entries. That is how `BR.component.ports` lists them. The maps moved between game
+builds (EA4 has them at `+0x190` and `+0x1A0`), so the bridge reads their offsets from
+`BRRegistry::IsComponentWirePortRefValid`, which looks a port up in one map or the other by its
+`bAsOutput` argument (`__port_maps`, [`native/windows-patterns.md`](../native/windows-patterns.md) §6).
 
 `BRLuauComponentLibrary:GetPortName` returns the plain FName text whatever the type fields
 say, so it can't validate a ref.
@@ -101,7 +105,7 @@ report line: "You do not have permission to use admin gates." So:
 
 `BR.player.server()` sets `bIsOwner`, which grants every permission whatever the server's roles say
 (the Owner role itself can't be given with `SetHasRole`). `BR.brick.transaction` returns the report
-lines as `report.lines`: `CustomReportLines` is a TArray of FText at `+0x88`.
+lines as `report.lines`: `CustomReportLines`, a TArray of FText (offset from reflection, see above).
 
 Results seen in the report:
 
@@ -188,6 +192,14 @@ find them by pattern.
   from a world subsystem lookup on the target object (`0x779ecc0(object + 0x270)`), so it isn't
   a plain field. The gate resolves it as soon as the Target wire is made, without firing, and it
   is 0 until then. Ids are stable across a restart.
+- **Since the EA4 bot AI update:** the caller resolves the sender and passes a
+  `ResolvedHandle` (`{ registry, type object, u32 brick, u64 handle }`, packed to 4, handle at
+  +0x14) instead of the handle. The dispatcher no longer calls a resolve function: it decodes
+  each receiver handle inline through the component storage (`__component_data`'s), skips a
+  slot whose byte at +6 has bit 0 set, takes the slot's u16 at +4 as an index into a global
+  table of component type objects, checks the type against `BrickComponentType_Event_Custom`,
+  and calls `enqueue(type, const ResolvedHandle*, payload)`. On Windows the dispatcher destroys
+  the payload itself.
 - **Payload ownership:** the caller builds the payload (`TArray<WireValue, TInlineAllocator<8>>`,
   0x158 bytes, always 8 values; an unconnected input is a double 0), and destroys it after the
   call. Receivers copy each value, taking their own reference to a string.
@@ -210,8 +222,11 @@ How BR uses it (`BR.event.custom`, `on_custom`):
   `(name, 0, owner)` for a targeted one, since the scope a sender contributes is its brick's
   owner index. The map at `reg+0x3d0` and each entry's target map are dense (entries
   `0..Num-1` are all live), so they are scanned rather than hashed. Each receiver handle is
-  resolved and queued through the same two functions the dispatcher calls, whose addresses
-  the bridge reads from the dispatcher's call instructions after checking they are calls. A
+  resolved as the dispatcher resolves it and queued through the enqueue function it calls.
+  The bridge decodes the dispatcher's instructions (Zydis) and finds the registry offsets, the
+  enqueue call, the type table and the `ResolvedHandle` layout by what the instructions do,
+  not where they sit, so code moving inside the function doesn't break it
+  (`native/windows-patterns.md`, section 2, lists the rules). A
   targeted event's id is `BRLuauEntityLibrary:GetId(entity).ElementID`, the same id a Send gate
   caches. The send is recorded for Lua listeners as the detour would. Strings are fresh
   `WireString`s, and the bridge drops the payload's reference afterwards as `TSharedPtr` does
@@ -241,7 +256,9 @@ page, +0x48 current, +0x5a locked, +0x5c pages, +0x60 actions; a page is 0x7ff0 
 next and prev links, a u16 capacity (0x7fd8), bytes used and action count at +0x10..+0x14, a
 fix-up flag at +0x16, data from +0x18, and a table of u16 action offsets growing down from
 the end of the data. After filling an action, a record function calls its fourth virtual and
-sets the page's fix-up flag when it returns true.
+sets the page's fix-up flag when it returns true. BR constructs an action in place with its
+struct's `UScriptStruct::InitializeStruct`, vtable +0x2F0 on Linux (slot 94: after
+PreloadChildren, before DestroyStruct and CustomFindProperty).
 
 ## Permissions
 
@@ -423,7 +440,8 @@ Notes from testing them:
 - Health is `DamageLimit - Damage` on `BRCharacter` (bots too). `SetDamage(limit)` kills: the
   body stays, `HasLivingCharacter` turns false.
 - `ServerSetInventorySlot(slot, { Count, bIsPlaceable, ItemClass })` on the controller fills a
-  slot; item classes are `Weapon_*_C` (`/Game/Weapons/Melee/Knife/Weapon_Knife.Weapon_Knife_C`).
+  slot; item classes are content classes (`BRContentClass`
+  `/Memory/BRContent/Weapon.base-weapons+knife`, content ID `base:weapons/knife`).
   Bots have inventories (10 slots) but no controller to call it on.
 - `ClientDisplayText`, `ClientPushStatusMessage`, `ClientShowMessageBoxDialog` and
   `ClientPushChatMessage` are client RPCs. On a controller with no connection, UE runs a client
@@ -501,7 +519,8 @@ builder tools (`PlayerState.PlacerTool`, and `BRTool_*` actors whose owner is th
 
 Voice chat has no UFunctions. Each client connection has a `UBRVoiceChannel` (channel type
 `BRVoice`); the controller keeps it at `+0x13d8`. A client sends `{ u16 length, u64 position,
-u32 burst, Opus frame }`, and the channel's `ReceivedBunch` (vtable slot 91) passes it to the
+u32 burst, Opus frame }`, and the channel's `ReceivedBunch` (an override whose vtable slot moves between builds and platforms; BR.voice
+searches the overrides for the call) passes it to the
 routing function `route(UWorld*, ABRPlayerState* talker, const TArray<uint8>& frame, u64
 position, u32 burst)`, which a listen server's own encoder also calls. It checks the talker's
 voice chat permission, then for each listener in earshot writes `{ u32 talker PlayerId, u16
@@ -532,8 +551,12 @@ server for a null or stale one (seen with the empty `Brick` of a trace hit). `BR
 Channel, Targets, bComplex)`: `EBRLuauTraceChannel` 1..15 (`Brick`, ..., `Visibility` 14) and
 `EBRLuauTraceTargets` bits (`Brick` 1, `PhysicsBody` 2, ..., `WorldStatic` 1024, `All` 2047).
 Channel 0 or targets 0 hit nothing, which is why earlier zeroed attempts missed.
-`BRLuauTraceHit` (0x48): Entity `+0`, Brick `+8`, Position `+0x10`, Normal `+0x28`, Distance
-`+0x40`.
+`BRLuauTraceHit` (EA4, 0x50): Entity `+0` and Terrain `+0x10` are weak pointers
+(`FWeakObjectPtr`: object index, serial number), Brick `+8`, Position `+0x18`, Normal `+0x30`,
+Distance `+0x48`. EA4 added Terrain and made the actor fields weak, and `BRLuauOverlap` (Entity,
+Grid) is two weak pointers too; `world.lua` takes both layouts from reflection and reads the
+weak fields with `__weak_obj`. Reading a weak pointer as a `UObject*` is what crashed the
+server when EA4 came out.
 
 ## Found on a live server
 

@@ -1,7 +1,7 @@
 # omegga-ue4ss docs
 
 What this plugin does, the APIs it gives Lua mods and omegga plugins, and what was learned
-getting UE4SS to run on the Brickadia Linux server. Everything here was run on a server unless it
+getting UE4SS to run on the Brickadia dedicated server (Linux, and Windows in [windows.md](windows.md)). Everything here was run on a server unless it
 says otherwise.
 
 | Page | For |
@@ -9,9 +9,11 @@ says otherwise.
 | [architecture.md](architecture.md) | How the plugin, omegga, the launch wrapper and UE4SS fit together; files under `data/` |
 | [interop.md](interop.md) | Lua mods and omegga plugins calling each other, events, reacting to component changes |
 | [lua-api.md](lua-api.md) | The `omegga.brickadia` (`BR`) helpers, with recipes: bricks, gates, wires, component data, custom events, player events, players, entities, raycasts |
+| [luau.md](luau.md) | Natives for the game's own Luau: Brickadia mods calling UE4SS Lua (`BR.luau`, the `UE4SS` table), and how the bridge reaches the game's VM |
 | [brickadia-internals.md](brickadia-internals.md) | Opaque struct layouts, world context, transactions and trust, property changelists, WireString, interactions |
 | [signatures.md](signatures.md) | How signatures and vtable offsets are verified and corrected per game binary; after a game update |
 | [linux-port.md](linux-port.md) | What it took to run UE4SS on this server: the port, its patches, ABI findings |
+| [windows.md](windows.md) | The Windows server: the `dwmapi.dll` proxy, the start check on the exe, replacing loaded DLLs, the bridge's pipe |
 | [exploring.md](exploring.md) | Finding more of the game's API: object dumps, `dumpq`, testing calls safely |
 | [reference/ufunctions.md](reference/ufunctions.md) | Generated list of the UFunctions these docs use |
 | [`../types/`](../types) | Lua Language Server annotations for `BR`, `Omegga`, the native helpers and UE4SS's globals; game classes are generated per server ([editor completion](lua-api.md#editor-completion)) |

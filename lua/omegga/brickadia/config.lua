@@ -25,7 +25,9 @@ end
 local function write(path, values)
     local folder = path:match("^(.*/)")
     local probe = io.open(folder .. ".probe", "wb")
-    if not probe then
+    -- on Windows the plugin creates the folder before every start instead: a
+    -- shell command there would go through cmd.exe, with other quoting
+    if not probe and package.config:sub(1, 1) == "/" then
         os.execute("mkdir -p '" .. folder:gsub("'", "'\\''") .. "'")
         probe = io.open(folder .. ".probe", "wb")
     end

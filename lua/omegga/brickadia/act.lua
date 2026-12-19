@@ -8,12 +8,12 @@ local BR = I.BR
 local decode_report, offset, single = I.decode_report, I.offset, I.single
 local act = {}
 
---- Emotes, for BR.act.emote: each is the name of an emote Blueprint.
+--- Emotes, for BR.act.emote: each is an emote's content ID.
 act.EMOTE = {
-    Beckon = "BP_Emote_Beckon", Clap = "BP_Emote_Clap", Dab = "BP_Emote_Dab", Facepalm = "BP_Emote_Facepalm",
-    HatBow = "BP_Emote_Hat_Bow", Hug = "BP_Emote_Hug", Nod = "BP_Emote_Nod", Point = "BP_Emote_Point",
-    ShakeHead = "BP_Emote_ShakeHead", Shrug = "BP_Emote_Shrug", Sit = "BP_Emote_Sit", Think = "BP_Emote_Think",
-    TipHat = "BP_Emote_Tip_Hat", Wave = "BP_Emote_Wave",
+    Beckon = "base:emotes/beckon", Clap = "base:emotes/clap", Dab = "base:emotes/dab", Facepalm = "base:emotes/facepalm",
+    HatBow = "base:emotes/hat_bow", Hug = "base:emotes/hug", Nod = "base:emotes/nod", Point = "base:emotes/point",
+    ShakeHead = "base:emotes/shake_head", Shrug = "base:emotes/shrug", Sit = "base:emotes/sit", Think = "base:emotes/think",
+    TipHat = "base:emotes/tip_hat", Wave = "base:emotes/wave",
 }
 
 local EMOTE_DIR = "/Game/Pawns/FigureV2/Model/Animations/Emotes/"
@@ -50,9 +50,10 @@ end
 local function run(ps, kind, fn, args)
     local tm = controller(ps).BrickTransactionManager
     local at = __addr(tm) + offset(tm, "LastTransactionReport")
-    __poke(at, string.rep("\0", I.REPORT_COUNTERS_SIZE))
+    local l = I.report_layout()
+    __poke(at + l.first, string.rep("\0", l.lines - l.first))
     BR.raw.call(tool(ps, kind), "BRTool_" .. kind, fn, args)
-    return decode_report(__peek(at, I.REPORT_COUNTERS_SIZE + 0x10))
+    return decode_report(__peek(at, l.size))
 end
 
 -- BMC_* collections in the game instance's list, by BR.brick.MATERIAL name
@@ -128,7 +129,7 @@ end
 --- The placer pastes what it holds as its current placeable, which a client
 --- sets by holding the prefab; this sets it, and sends the copy size a client
 --- would (half the prefab's size). The game allows a player only so many pastes
---- in a short time (BR.Permission.Prefabs.BypassTimeout lifts that); a paste
+--- in a short time (BR.Permission.BuildLimitBypass.PrefabTimeout lifts that); a paste
 --- refused for that leaves an empty report.
 function act.place_prefab(ps, opts)
     if not opts.position then error("opts.position is required", 2) end
@@ -214,11 +215,16 @@ end
 --- Play an emote (a BR.act.EMOTE value) on the player's character, as the emote
 --- wheel does; it plays until it ends, the player moves, or BR.act.stop_emote.
 function act.emote(ps, emote)
-    local path = EMOTE_DIR .. emote .. "." .. emote .. "_C"
-    local cls = StaticFindObject(path)
-    if not (cls and cls:IsValid()) then
-        LoadAsset(path)
+    -- EA4 emotes are content ("base:emotes/wave"); a Blueprint name
+    -- ("BP_Emote_Wave") or short one ("Wave") maps to the base content's ID
+    local cls = I.content_object("Emote", I.content_name("emotes", emote))
+    if not cls then
+        local path = EMOTE_DIR .. emote .. "." .. emote .. "_C"
         cls = StaticFindObject(path)
+        if not (cls and cls:IsValid()) then
+            LoadAsset(path)
+            cls = StaticFindObject(path)
+        end
     end
     if not (cls and cls:IsValid()) then error("no emote " .. tostring(emote), 2) end
     character(ps):ServerStartEmoting(cls)

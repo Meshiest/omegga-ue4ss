@@ -36,7 +36,9 @@ local function alive(owner)
     if type(owner) == "string" then return BR.brick.valid(owner) end
     if not owner:IsValid() then return false end
     PLAYER_STATE = PLAYER_STATE or StaticFindObject("/Script/Engine.PlayerState")
-    if owner:IsA(PLAYER_STATE) then return players_present()[__addr(owner)] == true end
+    if owner:IsA(PLAYER_STATE) then
+        return players_present()[__addr(owner)] == true and not I.removed_bots[I.object_key(owner)]
+    end
     return true
 end
 

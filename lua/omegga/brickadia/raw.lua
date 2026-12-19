@@ -12,7 +12,16 @@ function raw.call(target, class, fn, args)
     local path = (class:find(".", 1, true) and "/Script/" .. class or SCRIPT .. class) .. ":" .. fn
     local l = layout(path)
     local buf = string.rep("\0", l.size)
-    for name, bytes in pairs(args or {}) do
+    args = args or {}
+    -- the game reads a World param without checking it, so one left unset (a
+    -- param a game update added) gets the world rather than a null pointer
+    if (l.World or l.WorldContextObject) and args.World == nil and args.WorldContextObject == nil then
+        args.World = BR.raw.ptr(BR.world.context())
+    end
+    for name, bytes in pairs(args) do
+        -- newer builds take the UWorld as World where older ones took WorldContextObject
+        if name == "WorldContextObject" and not l[name] and l.World then name = "World" end
+        if name == "World" and not l[name] and l.WorldContextObject then name = "WorldContextObject" end
         local p = l[name]
         assert(p, path .. " has no param " .. name)
         assert(#bytes <= p.size, string.format("%s.%s: %d bytes > %d", path, name, #bytes, p.size))
@@ -33,6 +42,21 @@ function raw.ptr(obj) return string.pack("<I8", obj and __addr(obj) or 0) end
 function raw.obj(bytes)
     local a = string.unpack("<I8", bytes)
     return a ~= 0 and __obj(a) or nil
+end
+
+--- The object a FWeakObjectPtr's 8 bytes name (a WeakObjectProperty field), or
+--- nil once it is gone.
+function raw.weak(bytes) return __weak_obj(bytes:sub(1, 8)) end
+
+--- A WireString's 16 bytes from a param buffer (a returned one) as text. The
+--- reference the call handed back is not released, so the string's few bytes
+--- stay allocated.
+function raw.wirestring(bytes)
+    local object = string.unpack("<I8", bytes)
+    if object == 0 then return "" end
+    local data, num = string.unpack("<I8i4", __peek(object, 12))
+    if data == 0 or num <= 1 then return "" end
+    return __peek(data, num - 1)
 end
 
 function raw.bool(bytes) return string.byte(bytes, 1) ~= 0 end

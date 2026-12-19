@@ -9,3 +9,4 @@ release/
 mods/*/dlls/
 native/work/
 native/build.log
+.scratch/

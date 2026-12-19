@@ -146,7 +146,8 @@
 ---@field move_entity fun(entity: TxEntity, transform: TxTransform)
 ---@field delete_entity fun(entity: TxEntity)
 ---@field entity_color fun(entity: TxEntity, slot: integer, color: Color)
----@field physics fun(entity: TxEntity, enabled: boolean)
+---@field frozen fun(entity: TxEntity, frozen: boolean)
+---@field physics fun(entity: TxEntity, enabled: boolean) tx.frozen(entity, not enabled)
 ---@field connect_joint fun(jointId: TxId, entity: TxEntity, transform: TxTransform)
 ---@field disconnect_joint fun(jointId: TxId, entity: TxEntity)
 
@@ -240,6 +241,7 @@
 ---@field distance number
 ---@field brick? BrickHandle
 ---@field entity? UObject
+---@field terrain? UObject
 
 ---@class ComponentField
 ---@field name string
@@ -272,19 +274,6 @@
 ---@field on_arrive? fun(ps: UObject)
 ---@field on_fail? fun(ps: UObject) it stopped getting closer
 
----@class NavFindOptions
----@field max_nodes? integer cells to search before giving up, default 3000
----@field budget? integer traces per tick, default 200 (about 10 ms)
-
----@class PathToOptions: MoveToOptions, NavFindOptions
----@field graph? boolean follow the baked graph (BR.nav.route) instead of searching
-
----@class NavPoint
----@field [1] number
----@field [2] number
----@field [3] number
----@field jump? boolean it takes a jump up to reach this point
-
 ---@class PlaceOptions
 ---@field position Vec3 grid units, the brick's center
 ---@field asset? BR.BrickAsset|string default "PB_DefaultBrick"
@@ -307,16 +296,18 @@
 
 ---@enum BREmote
 local BREmote = {
-    Beckon = "BP_Emote_Beckon", Clap = "BP_Emote_Clap", Dab = "BP_Emote_Dab", Facepalm = "BP_Emote_Facepalm",
-    HatBow = "BP_Emote_Hat_Bow", Hug = "BP_Emote_Hug", Nod = "BP_Emote_Nod", Point = "BP_Emote_Point",
-    ShakeHead = "BP_Emote_ShakeHead", Shrug = "BP_Emote_Shrug", Sit = "BP_Emote_Sit", Think = "BP_Emote_Think",
-    TipHat = "BP_Emote_Tip_Hat", Wave = "BP_Emote_Wave",
+    Beckon = "base:emotes/beckon", Clap = "base:emotes/clap", Dab = "base:emotes/dab", Facepalm = "base:emotes/facepalm",
+    HatBow = "base:emotes/hat_bow", Hug = "base:emotes/hug", Nod = "base:emotes/nod", Point = "base:emotes/point",
+    ShakeHead = "base:emotes/shake_head", Shrug = "base:emotes/shrug", Sit = "base:emotes/sit", Think = "base:emotes/think",
+    TipHat = "base:emotes/tip_hat", Wave = "base:emotes/wave",
 }
 
 ---@class BRRaw
 ---@field call fun(target: UObject, class: string, fn: string, args: table<string, Bytes>): table<string, Bytes>
 ---@field ptr fun(obj?: UObject): Bytes
 ---@field obj fun(bytes: Bytes): UObject?
+---@field weak fun(bytes: Bytes): UObject? the object a weak pointer's 8 bytes name, nil once gone
+---@field wirestring fun(bytes: Bytes): string a returned WireString's text
 ---@field bool fun(bytes: Bytes): boolean
 ---@field i32 fun(bytes: Bytes): integer
 ---@field ivec fun(x: number, y: number, z: number): Bytes
@@ -625,6 +616,7 @@ local BREmote = {
 ---@field tick fun(fn: fun(deltaSeconds: number)): fun()
 
 ---@class BRPlayer
+---@field ammo fun(weapon: UObject): integer, table<string, { loaded: integer, min: integer, max: integer }> loaded weapon resources: the total and per resource ID
 ---@field launch fun(ch: UObject, velocity: number[], opts?: { replace_xy?: boolean, replace_z?: boolean })
 ---@field set_can_respawn fun(ps: UObject, can: boolean)
 ---@field can_respawn fun(ps: UObject): boolean
@@ -753,18 +745,8 @@ local BREmote = {
 ---@field on_death fun(fn: fun(npc: UObject, info: table)): fun()
 ---@field list fun(): UObject[]
 
----@class BRNav
----@field CHARACTER { radius: number, height: number, step: number, jump: number, drop: number }
----@field find fun(from: Vec3, to: Vec3, done: fun(path: NavPoint[]?), opts?: NavFindOptions): fun() returns a cancel function
----@field clear fun(from: Vec3, to: Vec3): boolean a straight walk with nothing in the way
----@field bake fun(seed: Vec3, opts?: { radius?: number, cell?: integer, done?: fun(count: integer) }): fun() place node gates over the reachable area; returns a cancel function
----@field unbake fun(center?: Vec3, radius?: number): integer remove node gates (all, without a center)
----@field graph fun(reload?: boolean): { nodes: table[], by_cell: table, cell: integer }
----@field route fun(from: Vec3, to: Vec3): NavPoint[]? Dijkstra over the baked graph, with the costs the gates hold now
----@field GRAPH_DIRECTIONS integer[][] the direction of each edge-cost element, in order
-
 ---@class BRBot
----@field patrol fun(ps: UObject, points: number[][], opts?: { wait: number?, pathfind: boolean?, radius: number? }): fun()
+---@field patrol fun(ps: UObject, points: number[][], opts?: { wait: number?, radius: number? }): fun()
 ---@field follow fun(ps: UObject, target: UObject, opts?: { distance: number?, every: number? }): fun()
 ---@field spawn fun(name: string, opts?: BotSpawnOptions): UObject the bot's PlayerState
 ---@field is_bot fun(ps: UObject): boolean
@@ -772,7 +754,6 @@ local BREmote = {
 ---@field remove fun(ps: UObject) gone on the next tick
 ---@field move fun(ps: UObject, x: number, y: number) walk in world direction (x, y); (0, 0) stops
 ---@field move_to fun(ps: UObject, target: Vec3, opts?: MoveToOptions) walk straight there; walls are not avoided
----@field path_to fun(ps: UObject, target: Vec3, opts?: PathToOptions) walk there along a BR.nav path
 ---@field stop fun(ps: UObject)
 ---@field moving fun(ps: UObject): boolean
 ---@field look fun(ps: UObject, yaw?: number, pitch?: number) degrees; no angles: face the walking direction again
@@ -1039,7 +1020,6 @@ local BREmote = {
 ---@field entity BREntity
 ---@field zone BRZone
 ---@field npc BRNpc
----@field nav BRNav
 ---@field bot BRBot
 ---@field act BRAct
 ---@field voice BRVoice
@@ -1071,6 +1051,7 @@ local BREmote = {
 ---@field config BRConfig
 ---@field label BRLabel
 ---@field mover BRMover
+---@field luau BRLuau
 
 ---@class HttpRequest
 ---@field method string
@@ -1272,6 +1253,23 @@ local BREmote = {
 ---@class BRLabel
 ---@field create fun(position: integer[], opts?: { text: string?, billboard: "none"|"full"|"in_plane"?, color: integer[]?, outline: number?, outline_color: integer[]?, scale: number?, offset: number[]?, foreground: boolean? }): Label
 
+---@class BRLuauStatus
+---@field attached boolean the bridge is attached to the current world's Luau (BR.luau.eval works)
+---@field installed boolean the UE4SS table is in it (only while a native is callable: a plugin's, or one luau-natives lists)
+---@field state integer the attached lua_State's address, or 0
+---@field installs integer how many times it was installed (once per world)
+---@field error string? why the last attempt failed
+---@field allowed string[] the natives the ue4ss plugin's luau-natives setting lists
+---@field callable string[] the full names of every native the game's Luau can call (`<plugin>:<name>` for a plugin's)
+---@field functions table<string, integer> the Luau functions found, as offsets from the game image's base
+
+---@class BRLuau
+---@field native fun(name: string, fn?: fun(...: any): ...: any): string let the game's Luau call fn: as UE4SS.call("<plugin>:<name>", ...) in a mod an omegga plugin ships (callable from any world as soon as the plugin is installed), else as UE4SS.call(name, ...) once the ue4ss plugin's luau-natives setting lists name; nil takes it away; returns the full name
+---@field natives fun(): string[] the full names this mod exposed
+---@field eval fun(code: string): boolean, string run code in the world's Luau: ok and its results joined by tabs, or false and the error
+---@field ready fun(): boolean
+---@field status fun(): BRLuauStatus
+
 ---@class Mover
 ---@field position number[]
 ---@field stop fun(self: Mover)
@@ -1316,9 +1314,14 @@ function __raw_call(target, path, bytes) end
 ---@param obj UObject
 ---@return integer
 function __addr(obj) end
+--- Raises an error for an address that isn't a live UObject.
 ---@param address integer
 ---@return UObject?
 function __obj(address) end
+--- The object a FWeakObjectPtr's 8 bytes name, or nil once it is gone.
+---@param bytes Bytes
+---@return UObject?
+function __weak_obj(bytes) end
 ---@param text string
 ---@return integer
 function __fname(text) end
@@ -1352,9 +1355,25 @@ function __on_call_after(path, fn) end
 function __watchdog(ms) end
 ---@param fn fun(deltaSeconds: number)
 function __on_tick(fn) end
+---The game's Luau calls fn as UE4SS.call(full name, ...); fn takes and returns JSON (BR.luau.native wraps it).
+---The full name is `<plugin>:<name>` in a mod an omegga plugin ships, else `name`; `name` can't hold `:`.
+---@param name string
+---@param fn? fun(payload: string): string
+---@return string full name
+function __luau_native(name, fn) end
+---@param code string
+---@return boolean ok
+---@return string text
+function __luau_eval(code) end
+---@return BRLuauStatus
+function __luau_status() end
 ---@param handle Bytes
 ---@return integer?
 function __component_data(handle) end
+---The offsets of a component type object's input and output port maps
+---@return integer inputs
+---@return integer outputs
+function __port_maps() end
 ---@param name string
 ---@param fn fun(conn: integer, line: string)
 function __bridge_listen(name, fn) end

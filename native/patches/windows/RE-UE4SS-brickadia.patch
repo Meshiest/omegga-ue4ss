@@ -1,0 +1,2272 @@
+diff --git a/UE4SS/xmake.lua b/UE4SS/xmake.lua
+index cf094dc1..e232d2f5 100644
+--- a/UE4SS/xmake.lua
++++ b/UE4SS/xmake.lua
+@@ -2,12 +2,25 @@ if get_config("ue4ssCross") ~= "msvc-wine" then
+     includes("proxy_generator")
+ end
+ 
++-- The xmake-repo glaze package is stale (maxes at v5.5.2). The current code uses
++-- the glz::generic JSON API, which the CMake build pulls via glaze v6.4.0.
++-- Override the package locally to fetch v6.4.0 from git (glaze is header-only).
++package("glaze")
++    set_kind("library", {headeronly = true})
++    set_homepage("https://github.com/stephenberry/glaze")
++    add_urls("https://github.com/stephenberry/glaze.git")
++    add_versions("v6.4.0", "v6.4.0")
++    on_install(function (package)
++        os.cp("include/glaze", package:installdir("include"))
++    end)
++package_end()
++
+ add_requires("imgui v1.92.1", { debug = is_mode_debug(), configs = { win32 = true, dx11 = true, opengl3 = true, glfw_opengl3 = true , runtimes = get_mode_runtimes()} } )
+ add_requires("ImGuiTextEdit v1.2.0", { debug = is_mode_debug(), configs = {runtimes = get_mode_runtimes()} })
+ add_requires("IconFontCppHeaders v1.0", { debug = is_mode_debug(), configs = {runtimes = get_mode_runtimes()}})
+ add_requires("glfw 3.3.9", { debug = is_mode_debug() , configs = {runtimes = get_mode_runtimes()}})
+ add_requires("opengl", { debug = is_mode_debug(), configs = {runtimes = get_mode_runtimes()} })
+-add_requires("glaze v2.9.5", { debug = is_mode_debug(), configs = {runtimes = get_mode_runtimes()} })
++add_requires("glaze v6.4.0", { debug = is_mode_debug(), configs = {runtimes = get_mode_runtimes()} })
+ add_requires("fmt 11.2.0", { debug = is_mode_debug(), configs = {runtimes = get_mode_runtimes()} })
+ 
+ option("ue4ssBetaIsStarted")
+diff --git a/cppmods/xmake.lua b/cppmods/xmake.lua
+index fa55abae..48b766c7 100644
+--- a/cppmods/xmake.lua
++++ b/cppmods/xmake.lua
+@@ -1 +1,2 @@
+ includes("KismetDebuggerMod")
++includes("BrickadiaBridge")
+diff --git a/UE4SS/proxy_generator/main.cpp b/UE4SS/proxy_generator/main.cpp
+index 1f0f554f..b18992d3 100644
+--- a/UE4SS/proxy_generator/main.cpp
++++ b/UE4SS/proxy_generator/main.cpp
+@@ -204,6 +204,7 @@ int _tmain(int argc, TCHAR* argv[])
+     cpp_file << "#include <File/Macros.hpp>" << endl;
+     cpp_file << endl;
+     cpp_file << "#include <cstdint>" << endl;
++    cpp_file << "#include <format>" << endl;
+     cpp_file << "#include <fstream>" << endl;
+     cpp_file << "#include <string>" << endl;
+     cpp_file << endl;
+@@ -212,7 +213,6 @@ int _tmain(int argc, TCHAR* argv[])
+     cpp_file << "#include <shellapi.h>" << endl;
+     cpp_file << "#include <filesystem>" << endl;
+     cpp_file << endl;
+-    cpp_file << "#pragma comment(lib, \"user32.lib\")" << endl;
+     cpp_file << "#pragma comment(lib, \"shell32.lib\")" << endl;
+     cpp_file << endl;
+ 
+@@ -236,6 +236,49 @@ int _tmain(int argc, TCHAR* argv[])
+     cpp_file << "}" << endl;
+     cpp_file << endl;
+ 
++    // Nothing below shows a message box: a dedicated server runs without a desktop, and a
++    // dialog nobody can see would hang it. Failures go to the debugger output and, when
++    // the UE4SS directory exists, to proxy.log in it.
++    cpp_file << "std::wstring get_ue4ss_dir()" << endl;
++    cpp_file << "{" << endl;
++    cpp_file << "    const DWORD size = GetEnvironmentVariableW(L\"OMEGGA_UE4SS_DIR\", nullptr, 0);" << endl;
++    cpp_file << "    if (size == 0)" << endl;
++    cpp_file << "    {" << endl;
++    cpp_file << "        return L\"\";" << endl;
++    cpp_file << "    }" << endl;
++    cpp_file << "    std::wstring dir(size, L'\\0');" << endl;
++    cpp_file << "    const DWORD length = GetEnvironmentVariableW(L\"OMEGGA_UE4SS_DIR\", dir.data(), size);" << endl;
++    cpp_file << "    dir.resize(length < size ? length : 0);" << endl;
++    cpp_file << "    return dir;" << endl;
++    cpp_file << "}" << endl;
++    cpp_file << endl;
++
++    cpp_file << "void report(const std::wstring& ue4ss_dir, const std::string& message)" << endl;
++    cpp_file << "{" << endl;
++    cpp_file << "    const std::string line = \"[UE4SS proxy] \" + message + \"\\n\";" << endl;
++    cpp_file << "    OutputDebugStringA(line.c_str());" << endl;
++    cpp_file << "    std::error_code ec;" << endl;
++    cpp_file << "    if (ue4ss_dir.empty() || !fs::is_directory(ue4ss_dir, ec))" << endl;
++    cpp_file << "    {" << endl;
++    cpp_file << "        return;" << endl;
++    cpp_file << "    }" << endl;
++    cpp_file << "    std::ofstream log(fs::path(ue4ss_dir) / \"proxy.log\", std::ios::app);" << endl;
++    cpp_file << "    log << line;" << endl;
++    cpp_file << "}" << endl;
++    cpp_file << endl;
++
++    cpp_file << "std::string error_text(DWORD error)" << endl;
++    cpp_file << "{" << endl;
++    cpp_file << "    const std::error_code ec(error, std::system_category());" << endl;
++    cpp_file << "    std::string text = ec.message();" << endl;
++    cpp_file << "    while (!text.empty() && (text.back() == '\\n' || text.back() == '\\r' || text.back() == ' '))" << endl;
++    cpp_file << "    {" << endl;
++    cpp_file << "        text.pop_back();" << endl;
++    cpp_file << "    }" << endl;
++    cpp_file << "    return std::format(\"error 0x{:X}: {}\", error, text);" << endl;
++    cpp_file << "}" << endl;
++    cpp_file << endl;
++
+     cpp_file << "void load_original_dll()" << endl;
+     cpp_file << "{" << endl;
+     cpp_file << "    wchar_t path[MAX_PATH];" << endl;
+@@ -246,21 +289,14 @@ int _tmain(int argc, TCHAR* argv[])
+     cpp_file << "    SOriginalDll = LoadLibrary(dll_path.c_str());" << endl;
+     cpp_file << "    if (!SOriginalDll)" << endl;
+     cpp_file << "    {" << endl;
+-    cpp_file << "        const auto last_err = GetLastError();" << endl;
+-    cpp_file << "        const std::error_code ec(last_err, std::system_category());" << endl;
+-    cpp_file << "        std::string err_msg = std::format(\"Failed to load proxy DLL\\nError: 0x{:X}\\nMsg: {}\\nPath: {}\", last_err, std::system_error(ec).what(), std::string{dll_path.begin(), dll_path.end()});" << endl;
+-    cpp_file << "        MessageBoxA(nullptr, err_msg.c_str(), \"UE4SS Error\", MB_OK | MB_ICONERROR);" << endl;
+-    cpp_file << "        ExitProcess(0);" << endl;
++    cpp_file << "        // without the system DLL there is nothing to forward the game's calls to" << endl;
++    cpp_file << std::format("        report(get_ue4ss_dir(), \"loading the system {} failed (\" + error_text(GetLastError()) + \")\");", input_dll_name.string())
++             << endl;
++    cpp_file << "        ExitProcess(1);" << endl;
+     cpp_file << "    }" << endl;
+     cpp_file << "}" << endl;
+     cpp_file << endl;
+ 
+-    cpp_file << "bool is_absolute_path(const std::string& path)" << endl;
+-    cpp_file << "{" << endl;
+-    cpp_file << "    return fs::path(path).is_absolute();" << endl;
+-    cpp_file << "}" << endl;
+-    cpp_file << endl;
+-
+     cpp_file << "bool should_disable_ue4ss()" << endl;
+     cpp_file << "{" << endl;
+     cpp_file << "    int argc = 0;" << endl;
+@@ -285,93 +321,37 @@ int _tmain(int argc, TCHAR* argv[])
+     cpp_file << "}" << endl;
+     cpp_file << endl;
+ 
+-    cpp_file << "std::wstring get_ue4ss_path_from_args()" << endl;
++    // The game's install can be shared by servers with and without UE4SS, so the proxy
++    // loads UE4SS only into a process started with OMEGGA_UE4SS_DIR naming the directory
++    // that holds UE4SS.dll (UE4SS reads its settings and mods from there). Otherwise, or
++    // when loading fails, it only forwards, and the game starts without UE4SS.
++    cpp_file << "void load_ue4ss_dll(const std::wstring& ue4ss_dir)" << endl;
+     cpp_file << "{" << endl;
+-    cpp_file << "    int argc = 0;" << endl;
+-    cpp_file << "    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);" << endl;
+-    cpp_file << "    if (!argv)" << endl;
++    cpp_file << "    // backslashes only: LOAD_WITH_ALTERED_SEARCH_PATH is undefined for a path with forward slashes" << endl;
++    cpp_file << "    const fs::path dir = fs::path(ue4ss_dir).lexically_normal().make_preferred();" << endl;
++    cpp_file << "    if (!dir.is_absolute())" << endl;
+     cpp_file << "    {" << endl;
+-    cpp_file << "        return L\"\";" << endl;
++    cpp_file << "        report(L\"\", \"OMEGGA_UE4SS_DIR is not an absolute path; starting without UE4SS\");" << endl;
++    cpp_file << "        return;" << endl;
+     cpp_file << "    }" << endl;
+-    cpp_file << endl;
+-    cpp_file << "    std::wstring ue4ss_path;" << endl;
+-    cpp_file << "    for (int i = 0; i < argc - 1; i++)" << endl;
++    cpp_file << "    const fs::path dll = dir / \"UE4SS.dll\";" << endl;
++    cpp_file << "    std::error_code ec;" << endl;
++    cpp_file << "    if (!fs::is_regular_file(dll, ec))" << endl;
+     cpp_file << "    {" << endl;
+-    cpp_file << "        if (wcscmp(argv[i], L\"--ue4ss-path\") == 0)" << endl;
+-    cpp_file << "        {" << endl;
+-    cpp_file << "            ue4ss_path = argv[i + 1];" << endl;
+-    cpp_file << "            break;" << endl;
+-    cpp_file << "        }" << endl;
++    cpp_file << "        report(ue4ss_dir, \"no UE4SS.dll in OMEGGA_UE4SS_DIR; starting without UE4SS\");" << endl;
++    cpp_file << "        return;" << endl;
+     cpp_file << "    }" << endl;
+-    cpp_file << endl;
+-    cpp_file << "    LocalFree(argv);" << endl;
+-    cpp_file << "    return ue4ss_path;" << endl;
+-    cpp_file << "}" << endl;
+-    cpp_file << endl;
+-
+-    cpp_file << "HMODULE load_ue4ss_dll(HMODULE moduleHandle)" << endl;
+-    cpp_file << "{" << endl;
+-    cpp_file << "    HMODULE hModule = nullptr;" << endl;
+-    cpp_file << "    wchar_t moduleFilenameBuffer[1024]{'\\0'};" << endl;
+-    cpp_file << "    GetModuleFileNameW(moduleHandle, moduleFilenameBuffer, sizeof(moduleFilenameBuffer) / sizeof(wchar_t));" << endl;
+-    cpp_file << "    const auto currentPath = std::filesystem::path(moduleFilenameBuffer).parent_path();" << endl;
+-    cpp_file << "    const fs::path ue4ssPath = currentPath / \"ue4ss\" / \"UE4SS.dll\";" << endl;
+-    cpp_file << endl;
+-
+-    cpp_file << "    // Check for --ue4ss-path command line argument" << endl;
+-    cpp_file << "    std::wstring cmdLineUe4ssPath = get_ue4ss_path_from_args();" << endl;
+-    cpp_file << "    if (!cmdLineUe4ssPath.empty())" << endl;
++    cpp_file << "    // the loader's own error dialog (for a damaged or mismatched DLL) is turned off too," << endl;
++    cpp_file << "    // and UE4SS.dll's own imports resolve from its directory first" << endl;
++    cpp_file << "    DWORD previous_mode = 0;" << endl;
++    cpp_file << "    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &previous_mode);" << endl;
++    cpp_file << "    const HMODULE loaded = LoadLibraryExW(dll.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);" << endl;
++    cpp_file << "    const DWORD error = GetLastError();" << endl;
++    cpp_file << "    SetThreadErrorMode(previous_mode, nullptr);" << endl;
++    cpp_file << "    if (!loaded)" << endl;
+     cpp_file << "    {" << endl;
+-    cpp_file << "        fs::path ue4ssArgPath = cmdLineUe4ssPath;" << endl;
+-    cpp_file << "        if (!ue4ssArgPath.is_absolute())" << endl;
+-    cpp_file << "        {" << endl;
+-    cpp_file << "            ue4ssArgPath = currentPath / ue4ssArgPath;" << endl;
+-    cpp_file << "        }" << endl;
+-    cpp_file << endl;
+-    cpp_file << "        // Attempt to load UE4SS.dll from the command line path" << endl;
+-    cpp_file << "        hModule = LoadLibrary(ue4ssArgPath.c_str());" << endl;
+-    cpp_file << "        if (hModule)" << endl;
+-    cpp_file << "        {" << endl;
+-    cpp_file << "            return hModule;" << endl;
+-    cpp_file << "        }" << endl;
++    cpp_file << "        report(ue4ss_dir, \"loading UE4SS.dll failed (\" + error_text(error) + \"); starting without UE4SS\");" << endl;
+     cpp_file << "    }" << endl;
+-    cpp_file << endl;
+-
+-    cpp_file << "    // Check for override.txt" << endl;
+-    cpp_file << "    const fs::path overrideFilePath = currentPath / \"override.txt\";" << endl;
+-    cpp_file << "    if (fs::exists(overrideFilePath))" << endl;
+-    cpp_file << "    {" << endl;
+-    cpp_file << "        std::ifstream overrideFile(overrideFilePath);" << endl;
+-    cpp_file << "        std::string overridePath;" << endl;
+-    cpp_file << "        if (std::getline(overrideFile, overridePath))" << endl;
+-    cpp_file << "        {" << endl;
+-    cpp_file << "            fs::path ue4ssOverridePath = overridePath;" << endl;
+-    cpp_file << "            if (!is_absolute_path(overridePath))" << endl;
+-    cpp_file << "            {" << endl;
+-    cpp_file << "                ue4ssOverridePath = currentPath / overridePath;" << endl;
+-    cpp_file << "            }" << endl;
+-    cpp_file << endl;
+-    cpp_file << "            ue4ssOverridePath = ue4ssOverridePath / \"UE4SS.dll\";" << endl;
+-    cpp_file << endl;
+-    cpp_file << "            // Attempt to load UE4SS.dll from the override path" << endl;
+-    cpp_file << "            hModule = LoadLibrary(ue4ssOverridePath.c_str());" << endl;
+-    cpp_file << "            if (hModule)" << endl;
+-    cpp_file << "            {" << endl;
+-    cpp_file << "                return hModule;" << endl;
+-    cpp_file << "            }" << endl;
+-    cpp_file << "        }" << endl;
+-    cpp_file << "    }" << endl;
+-    cpp_file << endl;
+-
+-    cpp_file << "    // Attempt to load UE4SS.dll from ue4ss directory" << endl;
+-    cpp_file << "    hModule = LoadLibrary(ue4ssPath.c_str());" << endl;
+-    cpp_file << "    if (!hModule)" << endl;
+-    cpp_file << "    {" << endl;
+-    cpp_file << "        // If loading from ue4ss directory fails, load from the current directory" << endl;
+-    cpp_file << "        hModule = LoadLibrary(L\"UE4SS.dll\");" << endl;
+-    cpp_file << "    }" << endl;
+-    cpp_file << endl;
+-    cpp_file << "    return hModule;" << endl;
+     cpp_file << "}" << endl;
+     cpp_file << endl;
+ 
+@@ -389,13 +369,10 @@ int _tmain(int argc, TCHAR* argv[])
+     cpp_file << "            return TRUE;" << endl;
+     cpp_file << "        }" << endl;
+     cpp_file << endl;
+-    cpp_file << "        HMODULE hUE4SSDll = load_ue4ss_dll(hInstDll);" << endl;
+-    cpp_file << "        if (!hUE4SSDll)" << endl;
++    cpp_file << "        const std::wstring ue4ss_dir = get_ue4ss_dir();" << endl;
++    cpp_file << "        if (!ue4ss_dir.empty())" << endl;
+     cpp_file << "        {" << endl;
+-    cpp_file << "            MessageBox(nullptr, L\"Failed to load UE4SS.dll. Please see the docs on correct installation: "
+-                "https://docs.ue4ss.com/installation-guide\", L\"UE4SS Error\", MB_OK | MB_ICONERROR);"
+-             << endl;
+-    cpp_file << "            ExitProcess(0);" << endl;
++    cpp_file << "            load_ue4ss_dll(ue4ss_dir);" << endl;
+     cpp_file << "        }" << endl;
+     cpp_file << "    }" << endl;
+     cpp_file << "    else if (fdwReason == DLL_PROCESS_DETACH)" << endl;
+diff --git a/brickadia/MemberVariableLayout.ini b/brickadia/MemberVariableLayout.ini
+new file mode 100644
+index 00000000..210d32fa
+--- /dev/null
++++ b/brickadia/MemberVariableLayout.ini
+@@ -0,0 +1,1074 @@
++[UObjectBase]
++; Total Size: 0x28
++; EObjectFlags                        Size: 0x0004
++ObjectFlags = 0x8
++; int32                               Size: 0x0004
++InternalIndex = 0xC
++; ObjectPtr_Private::TNonAccessTrackedObjectPtr<UClass> Size: 0x0008
++ClassPrivate = 0x10
++; UObjectBase::FNameAndObjectHashIndex Size: 0x0008
++NamePrivate = 0x18
++; ObjectPtr_Private::TNonAccessTrackedObjectPtr<UObject> Size: 0x0008
++OuterPrivate = 0x20
++UEP_TotalSize = 0x28
++
++[UScriptStruct::ICppStructOps]
++; Total Size: 0x10
++; const UE::CoreUObject::Private::FStructOpsFakeVTable* Size: 0x0008
++FakeVPtr = 0x0
++; const int32                         Size: 0x0008
++Size = 0x8
++; const int32                         Size: 0x0008
++Alignment = 0xC
++UEP_TotalSize = 0x10
++
++[FOutputDevice]
++; Total Size: 0x10
++; bool                                Size: 0x0001
++bSuppressEventTag = 0x8
++; bool                                Size: 0x0001
++bAutoEmitLineTerminator = 0x9
++UEP_TotalSize = 0x10
++
++[UStruct]
++; Total Size: 0xB0
++; TObjectPtr<UStruct>                 Size: 0x0008
++SuperStruct = 0x40
++; TObjectPtr<UField>                  Size: 0x0008
++Children = 0x48
++; FField*                             Size: 0x0008
++ChildProperties = 0x50
++; int32                               Size: 0x0004
++PropertiesSize = 0x58
++; int16                               Size: 0x0002
++MinAlignment = 0x5C
++; std::atomic<unsigned short>         Size: 0x0002
++StructStateFlags = 0x5E
++; TArray<unsigned char,TSizedDefaultAllocator<32> > Size: 0x0010
++Script = 0x60
++; FProperty*                          Size: 0x0008
++PropertyLink = 0x70
++; FProperty*                          Size: 0x0008
++RefLink = 0x78
++; FProperty*                          Size: 0x0008
++DestructorLink = 0x80
++; FProperty*                          Size: 0x0008
++PostConstructLink = 0x88
++; TArray<TObjectPtr<UObject>,TSizedDefaultAllocator<32> > Size: 0x0010
++ScriptAndPropertyObjectReferences = 0x90
++; TArray<TTuple<TFieldPath<FField>,int>,TSizedDefaultAllocator<32> >* Size: 0x0008
++UnresolvedScriptProperties = 0xA0
++UEP_TotalSize = 0xB0
++
++[UGameViewportClient]
++; Total Size: 0x320
++; TObjectPtr<UConsole>                Size: 0x0008
++ViewportConsole = 0x40
++; TArray<FDebugDisplayProperty,TSizedDefaultAllocator<32> > Size: 0x0010
++DebugProperties = 0x48
++; TArray<FSplitscreenData,TSizedDefaultAllocator<32> > Size: 0x0010
++SplitscreenInfo = 0x58
++; int32                               Size: 0x0004
++MaxSplitscreenPlayers = 0x68
++; uint32                              Size: 0x0004
++bIsPlayInEditorViewport = 0x6C:0:1:4
++; uint32                              Size: 0x0004
++bDisableWorldRendering = 0x6C:1:1:4
++; uint32                              Size: 0x0004
++bEnablePlayersSplitRT = 0x6C:2:1:4
++; TEnumAsByte<ESplitScreenType::Type> Size: 0x0001  Padding: 0x7
++ActiveSplitscreenType = 0x70
++; TObjectPtr<UWorld>                  Size: 0x0008  Padding: 0x8
++World = 0x78
++; bool                                Size: 0x0001  Padding: 0x27
++bSuppressTransitionMessage = 0x88
++; int32                               Size: 0x0004  Padding: 0x4
++ViewModeIndex = 0xB0
++; FEngineShowFlags                    Size: 0x0040
++EngineShowFlags = 0xB8
++; FSceneViewport*                     Size: 0x0008
++Viewport = 0xF8
++; FSceneViewport*                     Size: 0x0008
++ViewportFrame = 0xF8
++; uint32                              Size: 0x0004
++AudioDeviceHandle = 0x100
++; bool                                Size: 0x0001  Padding: 0x3
++bHasAudioFocus = 0x104
++; TWeakPtr<SWindow,1>                 Size: 0x0010
++Window = 0x108
++; TSharedPtr<SOverlay,1>              Size: 0x0010
++ViewportOverlayWidget = 0x118
++; TSharedPtr<IGameLayerManager,1>     Size: 0x0010
++GameLayerManager = 0x128
++; FName                               Size: 0x0008
++CurrentBufferVisualizationMode = 0x138
++; FName                               Size: 0x0008
++CurrentNaniteVisualizationMode = 0x140
++; FName                               Size: 0x0008
++CurrentLumenVisualizationMode = 0x148
++; FName                               Size: 0x0008
++CurrentMegaLightsVisualizationMode = 0x150
++; FName                               Size: 0x0008
++CurrentSubstrateVisualizationMode = 0x158
++; FName                               Size: 0x0008
++CurrentGroomVisualizationMode = 0x160
++; FName                               Size: 0x0008
++CurrentVirtualShadowMapVisualizationMode = 0x168
++; TWeakPtr<SWindow,1>                 Size: 0x0010
++HighResScreenshotDialog = 0x170
++; TMap<FName, void *>                 Size: 0x0010
++HardwareCursorCache = 0x180
++; TMap<EMouseCursor::Type, void *>    Size: 0x0010
++HardwareCursors = 0x190
++; TMap<EMouseCursor::Type, TSharedPtr<SWidget,1>> Size: 0x0010
++CursorWidgets = 0x1A0
++; bool                                Size: 0x0001  Padding: 0x14F
++bUseSoftwareCursorWidgets = 0x1B0
++; FStatUnitData*                      Size: 0x0008
++StatUnitData = 0x300
++; FStatThermalsData*                  Size: 0x0008
++StatThermalsData = 0x308
++; FStatHitchesData*                   Size: 0x0008
++StatHitchesData = 0x310
++; bool                                Size: 0x0001
++bDisableSplitScreenOverride = 0x318
++; bool                                Size: 0x0001
++bIgnoreInput = 0x319
++; EMouseCaptureMode                   Size: 0x0001
++MouseCaptureMode = 0x31A
++; bool                                Size: 0x0001
++bHideCursorDuringCapture = 0x31B
++; EMouseLockMode                      Size: 0x0001
++MouseLockMode = 0x31C
++; bool                                Size: 0x0001
++bIsMouseOverClient = 0x31D
++UEP_TotalSize = 0x320
++
++[FUObjectItem]
++; Total Size: 0x18
++; int64                               Size: 0x0008
++FlagsAndRefCount = 0x0
++; uint8                               Size: 0x0001  Padding: 0x7
++RemoteId = 0x0
++; UObjectBase*                        Size: 0x0008
++Object = 0x8
++; uint32                              Size: 0x0004  Padding: 0x4
++ObjectPtrLow = 0x8
++; int32                               Size: 0x0004
++SerialNumber = 0x10
++; int32                               Size: 0x0004
++ClusterRootIndex = 0x14
++UEP_TotalSize = 0x18
++
++[FUObjectArray]
++; Total Size: 0xE8
++; FChunkedFixedUObjectArray           Size: 0x0020
++ObjObjects = 0x0
++; int32                               Size: 0x0004
++ObjFirstGCIndex = 0x20
++; int32                               Size: 0x0004
++ObjLastNonGCIndex = 0x24
++; int32                               Size: 0x0004
++MaxObjectsNotConsideredByGC = 0x28
++; bool                                Size: 0x0001  Padding: 0x2B
++OpenForDisregardForGC = 0x2C
++; TArray<int,TSizedDefaultAllocator<32> > Size: 0x0010
++ObjAvailableList = 0x58
++; int32                               Size: 0x0004  Padding: 0x4
++ObjAvailableListEstimateCount = 0x68
++; TArray<FUObjectArray::FUObjectCreateListener *,TSizedDefaultAllocator<32> > Size: 0x0010  Padding: 0x28
++UObjectCreateListeners = 0x70
++; TArray<FUObjectArray::FUObjectDeleteListener *,TSizedDefaultAllocator<32> > Size: 0x0010  Padding: 0x28
++UObjectDeleteListeners = 0xA8
++; FThreadSafeCounter                  Size: 0x0004
++PrimarySerialNumber = 0xE0
++; bool                                Size: 0x0001
++bShouldRecycleObjectIndices = 0xE4
++UEP_TotalSize = 0xE8
++
++[TUObjectArray]
++; Total Size: 0x20
++; FUObjectItem**                      Size: 0x0008
++Objects = 0x0
++; int32                               Size: 0x0004
++NumElements = 0x8
++; int32                               Size: 0x0004
++MaxElements = 0xC
++; int32                               Size: 0x0004
++NumChunks = 0x10
++; int32                               Size: 0x0004
++MaxChunks = 0x14
++; FUObjectItem*                       Size: 0x0008
++PreAllocatedObjects = 0x18
++UEP_TotalSize = 0x20
++
++[FArchiveState]
++; Total Size: 0x90
++; uint8                               Size: 0x0001
++ArIsLoading = 0x28:0:1:1
++; uint8                               Size: 0x0001
++ArIsLoadingFromCookedPackage = 0x28:1:1:1
++; uint8                               Size: 0x0004
++ArIsSaving = 0x28:2:1:4
++; uint8                               Size: 0x0001
++ArIsTransacting = 0x28:3:1:1
++; uint8                               Size: 0x0001
++ArIsTextFormat = 0x28:4:1:1
++; uint8                               Size: 0x0001
++ArWantBinaryPropertySerialization = 0x28:5:1:1
++; uint8                               Size: 0x0001
++ArUseUnversionedPropertySerialization = 0x28:6:1:1
++; uint8                               Size: 0x0001
++ArForceUnicode = 0x28:7:1:1
++; uint8                               Size: 0x0001
++ArIsPersistent = 0x29:0:1:1
++; uint8                               Size: 0x0001
++ArIsError = 0x29:1:1:1
++; uint8                               Size: 0x0004
++ArIsCriticalError = 0x29:2:1:4
++; uint8                               Size: 0x0001
++ArShouldSkipCompilingAssets = 0x29:3:1:1
++; uint8                               Size: 0x0001
++ArShouldSkipUpdateCustomVersion = 0x29:4:1:1
++; uint8                               Size: 0x0001
++ArContainsCode = 0x29:5:1:1
++; uint8                               Size: 0x0001
++ArContainsMap = 0x29:6:1:1
++; uint8                               Size: 0x0001
++ArRequiresLocalizationGather = 0x29:7:1:1
++; uint8                               Size: 0x0001
++ArForceByteSwapping = 0x2A:0:1:1
++; uint8                               Size: 0x0001
++ArIgnoreArchetypeRef = 0x2A:1:1:1
++; uint8                               Size: 0x0004
++ArNoDelta = 0x2A:2:1:4
++; uint8                               Size: 0x0001
++ArNoIntraPropertyDelta = 0x2A:3:1:1
++; uint8                               Size: 0x0001
++ArIgnoreOuterRef = 0x2A:4:1:1
++; uint8                               Size: 0x0001
++ArIgnoreClassGeneratedByRef = 0x2A:5:1:1
++; uint8                               Size: 0x0001
++ArIgnoreClassRef = 0x2A:6:1:1
++; uint8                               Size: 0x0001
++ArAllowLazyLoading = 0x2A:7:1:1
++; uint8                               Size: 0x0001
++ArIsObjectReferenceCollector = 0x2B:0:1:1
++; uint8                               Size: 0x0001
++ArIsModifyingWeakAndStrongReferences = 0x2B:1:1:1
++; uint8                               Size: 0x0004
++ArIsCountingMemory = 0x2B:2:1:4
++; uint8                               Size: 0x0001
++ArShouldSkipBulkData = 0x2B:3:1:1
++; uint8                               Size: 0x0001
++ArIsFilterEditorOnly = 0x2B:4:1:1
++; uint8                               Size: 0x0001
++ArIsSavingOptionalObject = 0x2B:5:1:1
++; uint8                               Size: 0x0001
++ArIsSaveGame = 0x2B:6:1:1
++; uint8                               Size: 0x0001
++ArIsNetArchive = 0x2B:7:1:1
++; uint8                               Size: 0x0001
++ArUseCustomPropertyList = 0x2C:0:1:1
++; uint8                               Size: 0x0001
++ArMergeOverrides = 0x2C:1:1:1
++; uint8                               Size: 0x0004
++ArPreserveArrayElements = 0x2C:2:1:4
++; int32                               Size: 0x0004
++ArSerializingDefaults = 0x30
++; uint32                              Size: 0x0004
++ArPortFlags = 0x34
++; int64                               Size: 0x0008
++ArMaxSerializeSize = 0x38
++; FPackageFileVersion                 Size: 0x0008
++ArUEVer = 0x40
++; int32                               Size: 0x0004
++ArLicenseeUEVer = 0x48
++; FEngineVersionBase                  Size: 0x000C
++ArEngineVer = 0x4C
++; FCustomVersionContainer*            Size: 0x0008
++CustomVersionContainer = 0x58
++; const FCustomPropertyListNode*      Size: 0x0008
++ArCustomPropertyList = 0x60
++; FArchiveSavePackageData*            Size: 0x0008
++SavePackageData = 0x68
++; FProperty*                          Size: 0x0008  Padding: 0x8
++SerializedProperty = 0x70
++; bool                                Size: 0x0001  Padding: 0x7
++bCustomVersionsAreReset = 0x80
++; FArchiveState*                      Size: 0x0008
++NextProxy = 0x88
++UEP_TotalSize = 0x90
++
++[AGameModeBase]
++; Total Size: 0x300
++; FString                             Size: 0x0010
++OptionsString = 0x268
++; TSubclassOf<AGameSession>           Size: 0x0008  Padding: 0x10
++GameSessionClass = 0x278
++; TSubclassOf<APlayerState>           Size: 0x0008
++PlayerStateClass = 0x290
++; TSubclassOf<AHUD>                   Size: 0x0008  Padding: 0x8
++HUDClass = 0x298
++; TSubclassOf<ASpectatorPawn>         Size: 0x0008  Padding: 0x8
++SpectatorClass = 0x2A8
++; TSubclassOf<AServerStatReplicator>  Size: 0x0008
++ServerStatReplicatorClass = 0x2B8
++; TObjectPtr<AGameSession>            Size: 0x0008  Padding: 0x8
++GameSession = 0x2C0
++; TObjectPtr<AServerStatReplicator>   Size: 0x0008
++ServerStatReplicator = 0x2D0
++; FText                               Size: 0x0010
++DefaultPlayerName = 0x2D8
++; uint32                              Size: 0x0004
++bUseSeamlessTravel = 0x2E8:0:1:4
++; uint32                              Size: 0x0004
++bStartPlayersAsSpectators = 0x2E8:1:1:4
++; uint32                              Size: 0x0004
++bPauseable = 0x2E8:2:1:4
++; EReplicationSystem                  Size: 0x0001
++GameNetDriverReplicationSystem = 0x2EC
++UEP_TotalSize = 0x300
++
++[AGameMode]
++; Total Size: 0x348
++; FName                               Size: 0x0008
++MatchState = 0x300
++; uint32                              Size: 0x0004
++bDelayedStart = 0x308:0:1:4
++; int32                               Size: 0x0004
++NumSpectators = 0x30C
++; int32                               Size: 0x0004
++NumPlayers = 0x310
++; int32                               Size: 0x0004
++NumBots = 0x314
++; float                               Size: 0x0004
++MinRespawnDelay = 0x318
++; int32                               Size: 0x0004
++NumTravellingPlayers = 0x31C
++; TSubclassOf<ULocalMessage>          Size: 0x0008
++EngineMessageClass = 0x320
++; TArray<TObjectPtr<APlayerState>,TSizedDefaultAllocator<32> > Size: 0x0010
++InactivePlayerArray = 0x328
++; float                               Size: 0x0004
++InactivePlayerStateLifeSpan = 0x338
++; int32                               Size: 0x0004
++MaxInactivePlayers = 0x33C
++; bool                                Size: 0x0001
++bHandleDedicatedServerReplays = 0x340
++UEP_TotalSize = 0x348
++
++[AActor]
++; Total Size: 0x268
++; FActorTickFunction                  Size: 0x0030
++PrimaryActorTick = 0x28
++; uint8                               Size: 0x0001
++bNetTemporary = 0x58:0:1:1
++; uint8                               Size: 0x0001
++bNetStartup = 0x58:1:1:1
++; uint8                               Size: 0x0004
++bOnlyRelevantToOwner = 0x58:2:1:4
++; uint8                               Size: 0x0001
++bAlwaysRelevant = 0x58:3:1:1
++; uint8                               Size: 0x0001
++bReplicateMovement = 0x58:4:1:1
++; uint8                               Size: 0x0001
++bCallPreReplication = 0x58:5:1:1
++; uint8                               Size: 0x0001
++bCallPreReplicationForReplay = 0x58:6:1:1
++; uint8                               Size: 0x0001
++bHidden = 0x58:7:1:1
++; uint8                               Size: 0x0001
++bTearOff = 0x59:0:1:1
++; uint8                               Size: 0x0001
++bForceNetAddressable = 0x59:1:1:1
++; uint8                               Size: 0x0004
++bExchangedRoles = 0x59:2:1:4
++; uint8                               Size: 0x0001
++bNetLoadOnClient = 0x59:3:1:1
++; uint8                               Size: 0x0001
++bNetUseOwnerRelevancy = 0x59:4:1:1
++; uint8                               Size: 0x0001
++bRelevantForNetworkReplays = 0x59:5:1:1
++; uint8                               Size: 0x0001
++bRelevantForLevelBounds = 0x59:6:1:1
++; uint8                               Size: 0x0001
++bReplayRewindable = 0x59:7:1:1
++; uint8                               Size: 0x0001
++bAllowTickBeforeBeginPlay = 0x5A:0:1:1
++; uint8                               Size: 0x0001
++bAutoDestroyWhenFinished = 0x5A:1:1:1
++; uint8                               Size: 0x0004
++bCanBeDamaged = 0x5A:2:1:4
++; uint8                               Size: 0x0001
++bBlockInput = 0x5A:3:1:1
++; uint8                               Size: 0x0001
++bCollideWhenPlacing = 0x5A:4:1:1
++; uint8                               Size: 0x0001
++bFindCameraComponentWhenViewTarget = 0x5A:5:1:1
++; uint8                               Size: 0x0001
++bGenerateOverlapEventsDuringLevelStreaming = 0x5A:6:1:1
++; uint8                               Size: 0x0001
++bIgnoresOriginShifting = 0x5A:7:1:1
++; uint8                               Size: 0x0001
++bEnableAutoLODGeneration = 0x5B:0:1:1
++; uint8                               Size: 0x0001
++bIsEditorOnlyActor = 0x5B:1:1:1
++; uint8                               Size: 0x0004
++bActorSeamlessTraveled = 0x5B:2:1:4
++; uint8                               Size: 0x0001
++bReplicates = 0x5B:3:1:1
++; uint8                               Size: 0x0001
++bCanBeInCluster = 0x5B:4:1:1
++; uint8                               Size: 0x0001
++bAllowReceiveTickEventOnDedicatedServer = 0x5B:5:1:1
++; uint8                               Size: 0x0001
++bNetCheckedInitialPhysicsState = 0x5B:6:1:1
++; uint8                               Size: 0x0001
++bReplicateUsingRegisteredSubObjectList = 0x5B:7:1:1
++; uint8                               Size: 0x0001
++bHasFinishedSpawning = 0x5C:0:1:1
++; uint8                               Size: 0x0001
++bActorInitialized = 0x5C:1:1:1
++; uint8                               Size: 0x0004
++bActorBeginningPlayFromLevelStreaming = 0x5C:2:1:4
++; uint8                               Size: 0x0001
++bTickFunctionsRegistered = 0x5C:3:1:1
++; uint8                               Size: 0x0001
++bHasDeferredComponentRegistration = 0x5C:4:1:1
++; uint8                               Size: 0x0001
++bRunningUserConstructionScript = 0x5C:5:1:1
++; uint8                               Size: 0x0001
++bHasPreRegisteredAllComponents = 0x5C:6:1:1
++; uint8                               Size: 0x0001
++bHasRegisteredAllComponents = 0x5C:7:1:1
++; uint8                               Size: 0x0001
++bActorEnableCollision = 0x5D:0:1:1
++; uint8                               Size: 0x0001
++bActorIsBeingDestroyed = 0x5D:1:1:1
++; uint8                               Size: 0x0004
++bActorWantsDestroyDuringBeginPlay = 0x5D:2:1:4
++; AActor::EActorBeginPlayState        Size: 0x0001
++ActorHasBegunPlay = 0x5D:3:2:1
++; uint8                               Size: 0x0001
++bActorIsBeingConstructed = 0x5D:5:1:1
++; uint8                               Size: 0x0001
++bActorIsPendingPostNetInit = 0x5D:6:1:1
++; uint8                               Size: 0x0001
++bAsyncPhysicsTickEnabled = 0x5D:7:1:1
++; EActorUpdateOverlapsMethod          Size: 0x0001
++UpdateOverlapsMethodDuringLevelStreaming = 0x5E
++; EActorUpdateOverlapsMethod          Size: 0x0001
++DefaultUpdateOverlapsMethodDuringLevelStreaming = 0x5F
++; TEnumAsByte<ENetRole>               Size: 0x0001
++RemoteRole = 0x60
++; uint8                               Size: 0x0001  Padding: 0x2
++ActorCategory = 0x61
++; float                               Size: 0x0004
++InitialLifeSpan = 0x64
++; float                               Size: 0x0004
++CustomTimeDilation = 0x68
++; int32                               Size: 0x0004
++RayTracingGroupId = 0x6C
++; FRepAttachment                      Size: 0x0060
++AttachmentReplication = 0x70
++; FRepMovement                        Size: 0x0088
++ReplicatedMovement = 0xD0
++; TObjectPtr<AActor>                  Size: 0x0008
++Owner = 0x158
++; FName                               Size: 0x0008
++NetDriverName = 0x160
++; TEnumAsByte<ENetRole>               Size: 0x0001
++Role = 0x168
++; TEnumAsByte<ENetDormancy>           Size: 0x0001
++NetDormancy = 0x169
++; ESpawnActorCollisionHandlingMethod  Size: 0x0001
++SpawnCollisionHandlingMethod = 0x16A
++; TEnumAsByte<EAutoReceiveInput::Type> Size: 0x0001
++AutoReceiveInput = 0x16B
++; int32                               Size: 0x0004
++InputPriority = 0x16C
++; float                               Size: 0x0004  Padding: 0x4
++CreationTime = 0x170
++; TObjectPtr<UInputComponent>         Size: 0x0008
++InputComponent = 0x178
++; int32                               Size: 0x0004
++NetTag = 0x180
++; float                               Size: 0x0004
++NetCullDistanceSquared = 0x184
++; float                               Size: 0x0004
++NetUpdateFrequency = 0x188
++; float                               Size: 0x0004
++MinNetUpdateFrequency = 0x18C
++; float                               Size: 0x0004
++NetPriority = 0x190
++; EPhysicsReplicationMode             Size: 0x0001  Padding: 0x3
++PhysicsReplicationMode = 0x194
++; FActorLastRenderTime                Size: 0x0008  Padding: 0x8
++LastRenderTime = 0x198
++; TArray<TObjectPtr<AActor>,TSizedDefaultAllocator<32> > Size: 0x0010
++Children = 0x1A8
++; TObjectPtr<USceneComponent>         Size: 0x0008
++RootComponent = 0x1B8
++; FTimerHandle                        Size: 0x0008
++TimerHandle_LifeSpanExpired = 0x1C0
++; TObjectPtr<UHLODLayer>              Size: 0x0008
++HLODLayer = 0x1C8
++; TArray<FName,TSizedDefaultAllocator<32> > Size: 0x0010
++Layers = 0x1D0
++; TWeakObjectPtr<UChildActorComponent,FWeakObjectPtr> Size: 0x0008
++ParentComponent = 0x1E0
++; TArray<FName,TSizedDefaultAllocator<32> > Size: 0x0010
++Tags = 0x1E8
++; FTakeAnyDamageSignature             Size: 0x0001
++OnTakeAnyDamage = 0x1F8
++; FTakePointDamageSignature           Size: 0x0001
++OnTakePointDamage = 0x1F9
++; FTakeRadialDamageSignature          Size: 0x0001
++OnTakeRadialDamage = 0x1FA
++; FActorBeginOverlapSignature         Size: 0x0001
++OnActorBeginOverlap = 0x1FB
++; FActorEndOverlapSignature           Size: 0x0001
++OnActorEndOverlap = 0x1FC
++; FActorBeginCursorOverSignature      Size: 0x0001
++OnBeginCursorOver = 0x1FD
++; FActorEndCursorOverSignature        Size: 0x0001
++OnEndCursorOver = 0x1FE
++; FActorOnClickedSignature            Size: 0x0001
++OnClicked = 0x1FF
++; FActorOnReleasedSignature           Size: 0x0001
++OnReleased = 0x200
++; FActorOnInputTouchBeginSignature    Size: 0x0001
++OnInputTouchBegin = 0x201
++; FActorOnInputTouchEndSignature      Size: 0x0001
++OnInputTouchEnd = 0x202
++; FActorBeginTouchOverSignature       Size: 0x0001
++OnInputTouchEnter = 0x203
++; FActorEndTouchOverSignature         Size: 0x0001
++OnInputTouchLeave = 0x204
++; FActorHitSignature                  Size: 0x0001
++OnActorHit = 0x205
++; FActorDestroyedSignature            Size: 0x0001
++OnDestroyed = 0x206
++; FActorEndPlaySignature              Size: 0x0001
++OnEndPlay = 0x207
++; UE::Net::FSubObjectRegistry         Size: 0x0010
++ReplicatedSubObjects = 0x208
++; TArray<UE::Net::FReplicatedComponentInfo,TSizedDefaultAllocator<32> > Size: 0x0010
++ReplicatedComponentsInfo = 0x218
++UEP_TotalSize = 0x268
++
++[UPlayer]
++; Total Size: 0x48
++; int32                               Size: 0x0004
++CurrentNetSpeed = 0x38
++; int32                               Size: 0x0004
++ConfiguredInternetSpeed = 0x3C
++; int32                               Size: 0x0004
++ConfiguredLanSpeed = 0x40
++UEP_TotalSize = 0x48
++
++[ULocalPlayer]
++; Total Size: 0x248
++; FUniqueNetIdRepl                    Size: 0x0030
++CachedUniqueNetId = 0x48
++; TObjectPtr<UGameViewportClient>     Size: 0x0008  Padding: 0x38
++ViewportClient = 0x78
++; TEnumAsByte<EAspectRatioAxisConstraint> Size: 0x0001  Padding: 0xF
++AspectRatioAxisConstraint = 0xB8
++; uint32                              Size: 0x0004
++bSentSplitJoin = 0xC8:0:1:4
++; bool                                Size: 0x0001  Padding: 0x13
++bEmulateSplitscreen = 0xCC
++; TObjectPtr<UScriptViewportClient>   Size: 0x0008
++ViewportClientOverride = 0xE0
++; int32                               Size: 0x0004  Padding: 0x1C
++ControllerId = 0xE8
++; int32                               Size: 0x0004
++ConnectionIdentifier = 0x108
++; FPlatformUserId                     Size: 0x0004  Padding: 0x80
++PlatformUserId = 0x10C
++; FReply                              Size: 0x00B8
++SlateOperations = 0x190
++UEP_TotalSize = 0x248
++
++[FFieldClass]
++; Total Size: 0x48
++; FName                               Size: 0x0008
++Name = 0x8
++; EClassFlags                         Size: 0x0004  Padding: 0x4
++ClassFlags = 0x10
++; uint64                              Size: 0x0008
++Id = 0x18
++; EClassCastFlags                     Size: 0x0008
++CastFlags = 0x20
++; FFieldClass*                        Size: 0x0008
++SuperClass = 0x28
++; FField*                             Size: 0x0008
++DefaultObject = 0x30
++; std::function<FField*(const void*, const void*)>* Size: 0x0008
++ConstructFn = 0x38
++; std::atomic<int>                    Size: 0x0004
++UniqueNameIndexCounter = 0x40
++UEP_TotalSize = 0x48
++
++[FField]
++; Total Size: 0x30
++; FFieldClass*                        Size: 0x0008
++ClassPrivate = 0x8
++; FFieldVariant                       Size: 0x0008
++Owner = 0x10
++; FField*                             Size: 0x0008
++Next = 0x18
++; FName                               Size: 0x0008
++NamePrivate = 0x20
++; EObjectFlags                        Size: 0x0004
++FlagsPrivate = 0x28
++UEP_TotalSize = 0x30
++
++[UField]
++; Total Size: 0x30
++; TObjectPtr<UField>                  Size: 0x0008
++Next = 0x28
++UEP_TotalSize = 0x30
++
++[FProperty]
++; Total Size: 0x70
++; int32                               Size: 0x0004
++ArrayDim = 0x30
++; int32                               Size: 0x0004
++ElementSize = 0x34
++; EPropertyFlags                      Size: 0x0008
++PropertyFlags = 0x38
++; uint16                              Size: 0x0002  Padding: 0x2
++RepIndex = 0x40
++; int32                               Size: 0x0004
++Offset_Internal = 0x44
++; FProperty*                          Size: 0x0008
++PropertyLinkNext = 0x48
++; FProperty*                          Size: 0x0008
++NextRef = 0x50
++; FProperty*                          Size: 0x0008
++DestructorLinkNext = 0x58
++; FProperty*                          Size: 0x0008
++PostConstructLinkNext = 0x60
++; FName                               Size: 0x0008
++RepNotifyFunc = 0x68
++UEP_TotalSize = 0x70
++
++[FMulticastDelegateProperty]
++; Total Size: 0x78
++; TObjectPtr<UFunction>               Size: 0x0008
++SignatureFunction = 0x70
++UEP_TotalSize = 0x78
++
++[FObjectPropertyBase]
++; Total Size: 0x78
++; TObjectPtr<UClass>                  Size: 0x0008
++PropertyClass = 0x70
++UEP_TotalSize = 0x78
++
++[FWorldContext]
++; Total Size: 0x288
++; FName                               Size: 0x0008
++ContextHandle = 0xA0
++; FString                             Size: 0x0010
++TravelURL = 0xA8
++; uint8                               Size: 0x0001  Padding: 0x7
++TravelType = 0xB8
++; FURL                                Size: 0x0068
++LastURL = 0xC0
++; FURL                                Size: 0x0068  Padding: 0x18
++LastRemoteURL = 0x128
++; TArray<FName,TSizedDefaultAllocator<32> > Size: 0x0010  Padding: 0x10
++LevelsToLoadForPendingMapChange = 0x1A8
++; FString                             Size: 0x0010
++PendingMapChangeFailureDescription = 0x1C8
++; uint32                              Size: 0x0004  Padding: 0x24
++bShouldCommitPendingMapChange = 0x1D8:0:1:4
++; TObjectPtr<UGameViewportClient>     Size: 0x0008  Padding: 0x18
++GameViewport = 0x200
++; int32                               Size: 0x0004  Padding: 0x4
++PIEInstance = 0x220
++; FString                             Size: 0x0010  Padding: 0x4
++PIEPrefix = 0x228
++; bool                                Size: 0x0001
++RunAsDedicated = 0x23C
++; bool                                Size: 0x0001
++bWaitingOnOnlineSubsystem = 0x23D
++; bool                                Size: 0x0001  Padding: 0x1
++bIsPrimaryPIEInstance = 0x23E
++; uint32                              Size: 0x0004  Padding: 0x4
++AudioDeviceID = 0x240
++; FString                             Size: 0x0010
++CustomDescription = 0x248
++; float                               Size: 0x0004
++PIEFixedTickSeconds = 0x258
++; float                               Size: 0x0004
++PIEAccumulatedTickSeconds = 0x25C
++; TSet<FObjectKey,DefaultKeyFuncs<FObjectKey,0>,FDefaultSetAllocator> Size: 0x0010
++GarbageObjectsToVerify = 0x260
++; TArray<TObjectPtr<UWorld> *,TSizedDefaultAllocator<32> > Size: 0x0010
++ExternalReferences = 0x270
++; TObjectPtr<UWorld>                  Size: 0x0008
++ThisCurrentWorld = 0x280
++UEP_TotalSize = 0x288
++
++[UScriptStruct]
++; Total Size: 0xC0
++; EStructFlags                        Size: 0x0004
++StructFlags = 0xB0
++; bool                                Size: 0x0001  Padding: 0x3
++bPrepareCppStructOpsCompleted = 0xB4
++; UScriptStruct::ICppStructOps*       Size: 0x0008
++CppStructOps = 0xB8
++UEP_TotalSize = 0xC0
++
++[UWorld]
++; Total Size: 0x968
++; TArray<TObjectPtr<UObject>,TSizedDefaultAllocator<32> > Size: 0x0010
++ExtraReferencedObjects = 0x70
++; TArray<TObjectPtr<UObject>,TSizedDefaultAllocator<32> > Size: 0x0010  Padding: 0x40
++PerModuleDataObjects = 0x80
++; FString                             Size: 0x0010  Padding: 0x30
++StreamingLevelsPrefix = 0xD0
++; TOptional<bool>                     Size: 0x0002
++bSupportsMakingVisibleTransactionRequests = 0x110
++; TOptional<bool>                     Size: 0x0002  Padding: 0x4
++bSupportsMakingInvisibleTransactionRequests = 0x112
++; UE::FPlatformRWLock                 Size: 0x0008  Padding: 0x38
++PendingVisibilityLock = 0x118
++; bool                                Size: 0x0001  Padding: 0x27
++bAllowDeferredPhysicsStateCreation = 0x158
++; double                              Size: 0x0008  Padding: 0x3
++LastRenderTime = 0x180
++; uint8                               Size: 0x0001
++bWorldWasLoadedThisTick = 0x18B:0:1:1
++; uint8                               Size: 0x0001
++bTriggerPostLoadMap = 0x18B:1:1:1
++; uint8                               Size: 0x0004
++bInTick = 0x18B:2:1:4
++; uint8                               Size: 0x0001
++bIsBuilt = 0x18B:3:1:1
++; uint8                               Size: 0x0001
++bTickNewlySpawned = 0x18B:4:1:1
++; uint8                               Size: 0x0001
++bPostTickComponentUpdate = 0x18B:5:1:1
++; uint8                               Size: 0x0001
++bIsWorldInitialized = 0x18B:6:1:1
++; uint8                               Size: 0x0001
++bIsLevelStreamingFrozen = 0x18B:7:1:1
++; uint8                               Size: 0x0001
++bDoDelayedUpdateCullDistanceVolumes = 0x18C:0:1:1
++; uint8                               Size: 0x0001
++bIsRunningConstructionScript = 0x18C:1:1:1
++; uint8                               Size: 0x0004
++bShouldSimulatePhysics = 0x18C:2:1:4
++; uint8                               Size: 0x0001
++bIsDefaultLevel = 0x18C:3:1:1
++; uint8                               Size: 0x0001
++bRequestedBlockOnAsyncLoading = 0x18C:4:1:1
++; uint8                               Size: 0x0001
++bActorsInitialized = 0x18C:5:1:1
++; uint8                               Size: 0x0001
++bBegunPlay = 0x18C:6:1:1
++; uint8                               Size: 0x0001
++bMatchStarted = 0x18C:7:1:1
++; uint8                               Size: 0x0001
++bPlayersOnly = 0x18D:0:1:1
++; uint8                               Size: 0x0001
++bPlayersOnlyPending = 0x18D:1:1:1
++; uint8                               Size: 0x0004
++bStartup = 0x18D:2:1:4
++; uint8                               Size: 0x0001
++bIsTearingDown = 0x18D:3:1:1
++; uint8                               Size: 0x0001
++bKismetScriptError = 0x18D:4:1:1
++; uint8                               Size: 0x0001
++bDebugPauseExecution = 0x18D:5:1:1
++; uint8                               Size: 0x0001
++bIsCameraMoveableWhenPaused = 0x18D:6:1:1
++; uint8                               Size: 0x0001
++bAllowAudioPlayback = 0x18D:7:1:1
++; uint8                               Size: 0x0001
++bAreConstraintsDirty = 0x18E:0:1:1
++; uint8                               Size: 0x0001
++bRequiresHitProxies = 0x18E:1:1:1
++; uint8                               Size: 0x0004
++bShouldTick = 0x18E:2:1:4
++; uint8                               Size: 0x0001
++bStreamingDataDirty = 0x18E:3:1:1
++; uint8                               Size: 0x0001
++bShouldForceUnloadStreamingLevels = 0x18E:4:1:1
++; uint8                               Size: 0x0001
++bShouldForceVisibleStreamingLevels = 0x18E:5:1:1
++; uint8                               Size: 0x0001
++bMaterialParameterCollectionInstanceNeedsDeferredUpdate = 0x18E:6:1:1
++; uint8                               Size: 0x0001
++bHasEverBeenInitialized = 0x18E:7:1:1
++; uint8                               Size: 0x0001
++bAllowLumenPrimitiveTrackingInPreviewWorld = 0x18F:0:1:1
++; uint8                               Size: 0x0001
++bIsThePostGCDelegateRegistered = 0x18F:1:1:1
++; bool                                Size: 0x0001  Padding: 0x3
++bIsBeingCleanedUp = 0x190
++; uint32                              Size: 0x0004
++IsInBlockTillLevelStreamingCompleted = 0x194
++; int32                               Size: 0x0004  Padding: 0xC
++BlockTillLevelStreamingCompletedEpoch = 0x198
++; TObjectPtr<AGameModeBase>           Size: 0x0008  Padding: 0x38
++AuthorityGameMode = 0x1A8
++; int32                               Size: 0x0004  Padding: 0x344
++ActiveLevelCollectionIndex = 0x1E8
++; double                              Size: 0x0008  Padding: 0x120
++BuildStreamingDataTimer = 0x530
++; FURL                                Size: 0x0068  Padding: 0x70
++URL = 0x658
++; int32                               Size: 0x0004
++PlayerNum = 0x730
++; int32                               Size: 0x0004  Padding: 0x38
++StreamingVolumeUpdateDelay = 0x734
++; TArray<double,TSizedDefaultAllocator<32> > Size: 0x0010  Padding: 0x10
++PostProcessVolumeCachedSizes = 0x770
++; double                              Size: 0x0008
++LastTimeUnbuiltLightingWasEncountered = 0x790
++; double                              Size: 0x0008
++TimeSeconds = 0x798
++; double                              Size: 0x0008
++UnpausedTimeSeconds = 0x7A0
++; double                              Size: 0x0008
++RealTimeSeconds = 0x7A8
++; double                              Size: 0x0008
++AudioTimeSeconds = 0x7B0
++; float                               Size: 0x0004
++DeltaRealTimeSeconds = 0x7B8
++; float                               Size: 0x0004
++DeltaTimeSeconds = 0x7BC
++; double                              Size: 0x0008  Padding: 0x30
++PauseDelay = 0x7C0
++; float                               Size: 0x0004  Padding: 0x16
++NextSwitchCountdown = 0x7F8
++; uint16                              Size: 0x0002  Padding: 0x4
++NumStreamingLevelsBeingLoaded = 0x812
++; FString                             Size: 0x0010
++NextURL = 0x818
++; TArray<FName,TSizedDefaultAllocator<32> > Size: 0x0010
++PreparingLevelNames = 0x828
++; FName                               Size: 0x0008
++CommittedPersistentLevelName = 0x838
++; uint32                              Size: 0x0004
++bMarkedObjectsPendingKill = 0x840:0:1:4
++; uint32                              Size: 0x0004  Padding: 0xA0
++CleanupWorldTag = 0x844
++; FWorldSubsystemCollection           Size: 0x0050
++SubsystemCollection = 0x8E8
++; TOptional<UE::FTimeout>             Size: 0x0018
++AddToWorldTimeout = 0x938
++; TOptional<UE::FTimeout>             Size: 0x0018
++RemoveFromWorldTimeout = 0x950
++UEP_TotalSize = 0x968
++
++[UFunction]
++; Total Size: 0xE0
++; EFunctionFlags                      Size: 0x0004
++FunctionFlags = 0xB0
++; uint8                               Size: 0x0001  Padding: 0x1
++NumParms = 0xB4
++; uint16                              Size: 0x0002
++ParmsSize = 0xB6
++; uint16                              Size: 0x0002
++ReturnValueOffset = 0xB8
++; uint16                              Size: 0x0002
++RPCId = 0xBA
++; uint16                              Size: 0x0002  Padding: 0x2
++RPCResponseId = 0xBC
++; FProperty*                          Size: 0x0008
++FirstPropertyToInit = 0xC0
++; UFunction*                          Size: 0x0008
++EventGraphFunction = 0xC8
++; int32                               Size: 0x0004  Padding: 0x4
++EventGraphCallOffset = 0xD0
++; std::function<void(UObject*, FFrame&, void* const)>* Size: 0x0008
++Func = 0xD8
++UEP_TotalSize = 0xE0
++
++[UClass]
++; Total Size: 0x190
++; std::function<void(const void*)>*   Size: 0x0008
++ClassConstructor = 0xB0
++; std::function<UObject*(void*)>*     Size: 0x0008  Padding: 0x8
++ClassVTableHelperCtorCaller = 0xB8
++; int32                               Size: 0x0004
++ClassUnique = 0xC8
++; int32                               Size: 0x0004
++FirstOwnedClassRep = 0xCC
++; bool                                Size: 0x0001
++bCooked = 0xD0
++; bool                                Size: 0x0001
++bLayoutChanging = 0xD1
++; bool                                Size: 0x0001
++bNeedsDynamicSubobjectInstancing = 0xD2
++; bool                                Size: 0x0001
++bNeedsPostLoadSubobjectInstancing = 0xD3
++; int32                               Size: 0x0004
++PropertiesStartOffset = 0xD4
++; EClassFlags                         Size: 0x0004  Padding: 0x4
++ClassFlags = 0xD8
++; EClassCastFlags                     Size: 0x0008
++ClassCastFlags = 0xE0
++; TObjectPtr<UClass>                  Size: 0x0008
++ClassWithin = 0xE8
++; FName                               Size: 0x0008  Padding: 0x10
++ClassConfigName = 0xF0
++; TArray<TObjectPtr<UField>,TSizedDefaultAllocator<32> > Size: 0x0010
++NetFields = 0x108
++; TObjectPtr<UObject>                 Size: 0x0008
++ClassDefaultObject = 0x118
++; void*                               Size: 0x0008
++SparseClassData = 0x120
++; TObjectPtr<UScriptStruct>           Size: 0x0008
++SparseClassDataStruct = 0x128
++; TMap<FName, TObjectPtr<UFunction>>  Size: 0x0010
++FuncMap = 0x130
++; UE::FPlatformRWLock                 Size: 0x0008
++FuncMapLock = 0x140
++; UE::FPlatformRWLock                 Size: 0x0008
++AllFunctionsCacheLock = 0x148
++; TMap<FName, UFunction *>            Size: 0x0010
++AllFunctionsCache = 0x150
++; TArray<FImplementedInterface,TSizedDefaultAllocator<32> > Size: 0x0010
++Interfaces = 0x160
++; UE::GC::FSchemaOwner                Size: 0x0008
++ReferenceSchema = 0x170
++; TArray<FNativeFunctionLookup,TSizedDefaultAllocator<32> > Size: 0x0010
++NativeFunctionLookupTable = 0x178
++; UE::CoreUObject::Private::FPartialClass* Size: 0x0008
++Partials = 0x188
++UEP_TotalSize = 0x190
++
++[UEnum]
++; Total Size: 0x70
++; FString                             Size: 0x0010
++CppType = 0x30
++; UEnum::FNameData                    Size: 0x0018
++Names = 0x40
++; UEnum::ECppForm                     Size: 0x0001
++CppForm = 0x58
++; UEnum::EUnderlyingType              Size: 0x0001
++UnderlyingType = 0x59
++; EEnumFlags                          Size: 0x0001  Padding: 0x1
++EnumFlags = 0x5A
++; FName                               Size: 0x0008  Padding: 0x4
++EnumPackage = 0x5C
++; std::function<void(int32)>*         Size: 0x0008
++EnumDisplayNameFn = 0x68
++UEP_TotalSize = 0x70
++
++[FStructProperty]
++; Total Size: 0x78
++; TObjectPtr<UScriptStruct>           Size: 0x0008
++Struct = 0x70
++UEP_TotalSize = 0x78
++
++[FArrayProperty]
++; Total Size: 0x80
++; EArrayPropertyFlags                 Size: 0x0001  Padding: 0x7
++ArrayFlags = 0x70
++; FProperty*                          Size: 0x0008
++Inner = 0x78
++UEP_TotalSize = 0x80
++
++[FMapProperty]
++; Total Size: 0x90
++; FProperty*                          Size: 0x0008
++KeyProp = 0x70
++; FProperty*                          Size: 0x0008
++ValueProp = 0x78
++; FScriptMapLayout                    Size: 0x000C
++MapLayout = 0x80
++; EMapPropertyFlags                   Size: 0x0001
++MapFlags = 0x8C
++UEP_TotalSize = 0x90
++
++[FBoolProperty]
++; Total Size: 0x78
++; uint8                               Size: 0x0001
++FieldSize = 0x70
++; uint8                               Size: 0x0001
++ByteOffset = 0x71
++; uint8                               Size: 0x0001
++ByteMask = 0x72
++; uint8                               Size: 0x0001
++FieldMask = 0x73
++UEP_TotalSize = 0x78
++
++[FByteProperty]
++; Total Size: 0x78
++; TObjectPtr<UEnum>                   Size: 0x0008
++Enum = 0x70
++UEP_TotalSize = 0x78
++
++[FEnumProperty]
++; Total Size: 0x80
++; FNumericProperty*                   Size: 0x0008
++UnderlyingProp = 0x70
++; TObjectPtr<UEnum>                   Size: 0x0008
++Enum = 0x78
++UEP_TotalSize = 0x80
++
++[FClassProperty]
++; Total Size: 0x80
++; TObjectPtr<UClass>                  Size: 0x0008
++MetaClass = 0x78
++UEP_TotalSize = 0x80
++
++[FSoftClassProperty]
++; Total Size: 0x80
++; TObjectPtr<UClass>                  Size: 0x0008
++MetaClass = 0x78
++UEP_TotalSize = 0x80
++
++[FDelegateProperty]
++; Total Size: 0x78
++; TObjectPtr<UFunction>               Size: 0x0008
++SignatureFunction = 0x70
++UEP_TotalSize = 0x78
++
++[FInterfaceProperty]
++; Total Size: 0x78
++; TObjectPtr<UClass>                  Size: 0x0008
++InterfaceClass = 0x70
++UEP_TotalSize = 0x78
++
++[FFieldPathProperty]
++; Total Size: 0x78
++; FFieldClass*                        Size: 0x0008
++PropertyClass = 0x70
++UEP_TotalSize = 0x78
++
++[FSetProperty]
++; Total Size: 0x80
++; FProperty*                          Size: 0x0008
++ElementProp = 0x70
++; FCompactSetLayout                   Size: 0x0008
++SetLayout = 0x78
++UEP_TotalSize = 0x80
++
++[UDataTable]
++; Total Size: 0x98
++; TObjectPtr<UScriptStruct>           Size: 0x0008
++RowStruct = 0x28
++; TMap<FName, unsigned char *>        Size: 0x0010
++RowMap = 0x30
++; uint8                               Size: 0x0001
++bStripFromClientBuilds = 0x40:0:1:1
++; uint8                               Size: 0x0001
++bIgnoreExtraFields = 0x40:1:1:1
++; uint8                               Size: 0x0004
++bIgnoreMissingFields = 0x40:2:1:4
++; uint8                               Size: 0x0001  Padding: 0x7
++bPreserveExistingValues = 0x40:3:1:1
++; FString                             Size: 0x0010
++ImportKeyField = 0x48
++UEP_TotalSize = 0x98
++
+diff --git a/brickadia/UE4SS-settings.ini b/brickadia/UE4SS-settings.ini
+new file mode 100644
+index 00000000..ae0df0f1
+--- /dev/null
++++ b/brickadia/UE4SS-settings.ini
+@@ -0,0 +1,208 @@
++﻿[Overrides]
++; Path to the 'Mods' folder
++; Default: <dll_directory>/Mods
++ModsFolderPath =
++
++; Additional mods directories to load mods from.
++; Use + prefix to add a directory, - prefix to remove.
++; Can be relative to working directory or absolute paths.
++; Note: If multiple directories contain mods with the same name, the last one found will be loaded.
++; Example:
++;   +ModsFolderPaths = ../SharedMods
++;   +ModsFolderPaths = C:/MyMods
++;   -ModsFolderPaths = ../SharedMods
++; Default: None
++
++; Path to a specific mods.txt file to use as the controlling mod list.
++; If set, ONLY this mods.txt will be parsed instead of mods.txt from all mod directories.
++; Can be relative to working directory or an absolute path.
++; Example: ControllingModsTxt = ../MyMods/mods.txt
++; Default: Empty (parse mods.txt from all mod directories)
++ControllingModsTxt =
++
++[General]
++; Whether to reload all mods when the key defined by HotReloadKey is hit.
++; Default: 1
++EnableHotReloadSystem = 1
++
++; The key that will trigger a reload of all mods.
++; The CTRL key is always required.
++; Valid values (case-insensitive): Anything from Mods/Keybinds/Scripts/main.lua
++; Default: R
++HotReloadKey = F8
++
++; Whether the cache system for AOBs will be used.
++; Default: 1
++UseCache = 1
++
++; Whether caches will be invalidated if ue4ss.dll has changed
++; Default: 1
++InvalidateCacheIfDLLDiffers = 1
++
++; The number of seconds the scanner will scan for before giving up
++; Default: 30
++SecondsToScanBeforeGivingUp = 30
++
++; Whether to create UObject listeners in GUObjectArray to create a fast cache for use instead of iterating GUObjectArray.
++; Setting this to false can help if you're experiencing a crash on startup.
++; Default: true
++bUseUObjectArrayCache = true
++
++; Whether to perform a single AOB scan as soon as possible after the game starts.
++; Default: 1
++DoEarlyScan = 0
++
++; When the search query in the Live View tab is a hex number, try to find the UObject that contains that memory address.
++; Default: false
++bEnableSeachByMemoryAddress = false
++
++; The default execution method for ExecuteInGameThread Lua function.
++; Valid values (case-insensitive): EngineTick, ProcessEvent
++; EngineTick: Execute once per engine tick (once per frame, more predictable timing)
++; ProcessEvent: Execute on next ProcessEvent call (more frequent, lower latency)
++; Default: EngineTick
++DefaultExecuteInGameThreadMethod = EngineTick
++
++; The default method for converting FName to string.
++; Valid values (case-insensitive): Scan, Conv_NameToString
++; Default: Scan
++DefaultFNameToStringMethod = Scan
++
++[EngineVersionOverride]
++MajorVersion = 5
++MinorVersion = 9
++; True if the game is built as Debug, Development, or Test.
++; Default: false
++DebugBuild = 
++
++[ObjectDumper]
++; Whether to force all assets to be loaded before dumping objects
++; WARNING: Can require multiple gigabytes of extra memory
++; WARNING: Is not stable & will crash the game if you load past the main menu after dumping
++; Default: 0
++LoadAllAssetsBeforeDumpingObjects = 0
++
++; Whether to display the offset from the main executable for functions instead of the function pointer
++; Default: 0
++UseModuleOffsets = 0
++
++[CXXHeaderGenerator]
++; Whether to property offsets and sizes
++; Default: 1
++DumpOffsetsAndSizes = 1
++
++; Whether memory layouts of classes and structs should be accurate
++; This must be set to 1, if you want to use the generated headers in an actual C++ project
++; When set to 0, padding member variables will not be generated
++; NOTE: A VALUE OF 1 HAS NO PURPOSE YET! MEMORY LAYOUT IS NOT ACCURATE EITHER WAY!
++; Default: 0
++KeepMemoryLayout = 0
++
++; Whether to force all assets to be loaded before generating headers
++; WARNING: Can require multiple gigabytes of extra memory
++; WARNING: Is not stable & will crash the game if you load past the main menu after dumping
++; Default: 0
++LoadAllAssetsBeforeGeneratingCXXHeaders = 0
++
++[UHTHeaderGenerator]
++; Whether to skip generating packages that belong to the engine
++; Some games make alterations to the engine and for those games you might want to set this to 0
++; Default: 0
++IgnoreAllCoreEngineModules = 0
++
++; Whether to skip generating the "Engine" and "CoreUObject" packages
++; Default: 0
++IgnoreEngineAndCoreUObject = 0
++
++; Whether to force all UFUNCTION macros to have "BlueprintCallable"
++; Note: This will cause some errors in the generated headers that you will need to manually fix
++; Default: 1
++MakeAllFunctionsBlueprintCallable = 1
++
++; Whether to force all UPROPERTY macros to have "BlueprintReadWrite"
++; Also forces all UPROPERTY macros to have "meta=(AllowPrivateAccess=true)"
++; Default: 1
++MakeAllPropertyBlueprintsReadWrite = 1
++
++; Whether to force UENUM macros on enums to have 'BlueprintType' if the underlying type was implicit or uint8
++; Note: This also forces the underlying type to be uint8 where the type would otherwise be implicit
++; Default: 1
++MakeEnumClassesBlueprintType = 1
++
++; Whether to force "Config = Engine" on all UCLASS macros that use either one of:
++; "DefaultConfig", "GlobalUserConfig" or "ProjectUserConfig"
++; Default: 1
++MakeAllConfigsEngineConfig = 1
++
++[Debug]
++; Whether to enable the external UE4SS debug console.
++ConsoleEnabled = 1
++GuiConsoleEnabled = 1
++GuiConsoleVisible = 1
++
++; Multiplier for Font Size within the Debug Gui
++; Default: 1
++GuiConsoleFontScaling = 1.5
++
++; The API that will be used to render the GUI debug window.
++; Valid values (case-insensitive): dx11, d3d11, opengl
++; Default: opengl
++GraphicsAPI = opengl
++
++; The method with which the GUI will be rendered.
++; Valid values (case-insensitive):
++; ExternalThread: A separate thread will be used.
++; EngineTick: The UEngine::Tick function will be used.
++; GameViewportClientTick: The UGameViewportClient::Tick function will be used.
++; Default: ExternalThread
++RenderMode = ExternalThread
++
++[Threads]
++; The number of threads that the sig scanner will use (not real cpu threads, can be over your physical & hyperthreading max)
++; If the game is modular then multi-threading will always be off regardless of the settings in this file
++; Min: 1
++; Max: 4294967295
++; Default: 8
++SigScannerNumThreads = 4
++
++; The minimum size that a module has to be in order for multi-threading to be enabled
++; This should be large enough so that the cost of creating threads won't out-weigh the speed gained from scanning in multiple threads
++; Min: 0
++; Max: 4294967295
++; Default: 16777216
++SigScannerMultithreadingModuleSizeThreshold = 16777216
++
++[Memory]
++; The maximum memory usage (in percentage, see Task Manager %) allowed before asset loading (when LoadAllAssetsBefore* is 1) cannot happen.
++; Once this percentage is reached, the asset loader will stop loading and whatever operation was in progress (object dump, or cxx generator) will continue.
++; Default: 85
++MaxMemoryUsageDuringAssetLoading = 85
++
++[Hooks]
++HookProcessInternal = 1
++HookProcessLocalScriptFunction = 1
++HookInitGameState = 1
++HookLoadMap = 0
++HookCallFunctionByNameWithArguments = 1
++HookBeginPlay = 1
++HookEndPlay = 1
++HookLocalPlayerExec = 1
++HookAActorTick = 1
++HookEngineTick = 1
++; Method for resolving GameEngine::Tick address
++; Valid values (case-insensitive): Scan, VTable
++; Scan: Use PatternSleuth AOB scan (fallback to VTable if scan fails)
++; VTable: Use vtable lookup (fallback to Scan if vtable lookup fails)
++; Default: Scan
++EngineTickResolveMethod = Scan
++HookGameViewportClientTick = 1
++HookUObjectProcessEvent = 1
++HookProcessConsoleExec = 1
++HookUStructLink = 1
++FExecVTableOffsetInLocalPlayer = 0x28
++
++[CrashDump]
++EnableDumping = 1
++FullMemoryDump = 0
++
++[ExperimentalFeatures]
+diff --git a/brickadia/UE4SS_Signatures/CallFunctionByNameWithArguments.lua b/brickadia/UE4SS_Signatures/CallFunctionByNameWithArguments.lua
+new file mode 100644
+index 00000000..20d53889
+--- /dev/null
++++ b/brickadia/UE4SS_Signatures/CallFunctionByNameWithArguments.lua
+@@ -0,0 +1,7 @@
++function Register()
++    return "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC F8 00 00 00 48 8D AC 24 80 00 00 00 C5 F8 29 75 60 4C"
++end
++
++function OnMatchFound(MatchAddress)
++    return MatchAddress
++end
+diff --git a/brickadia/UE4SS_Signatures/FName_Constructor.lua b/brickadia/UE4SS_Signatures/FName_Constructor.lua
+new file mode 100644
+index 00000000..dbe89457
+--- /dev/null
++++ b/brickadia/UE4SS_Signatures/FName_Constructor.lua
+@@ -0,0 +1,8 @@
++function Register()
++    return "41 57 41 56 41 55 41 54 56 57 53 48 81 EC 40 04 00 00 48 89 CE 48 8B 05 ?? ?? ?? ?? 48 31 E0 48 89 84 24 38 04 00 00 45 31 C9 48 85 D2"
++    --5.7 return "56 48 83 EC 40 48 89 CE 48 8B 05 ?? ?? ?? ?? 48 31 E0 48 89 44 24 38 48 89 54 24 20 48 85 D2 74 2D 44 0F B7 0A 31 C0 48 89"
++end
++
++function OnMatchFound(MatchAddress)
++    return MatchAddress
++end
+diff --git a/brickadia/UE4SS_Signatures/FName_ToString.lua b/brickadia/UE4SS_Signatures/FName_ToString.lua
+new file mode 100644
+index 00000000..4b17b2b4
+--- /dev/null
++++ b/brickadia/UE4SS_Signatures/FName_ToString.lua
+@@ -0,0 +1,8 @@
++function Register()
++    return "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 68 08 00 00 C5 F9 7F BC 24 50 08 00 00 C5 F9 7F B4 24 40 08 00 00"
++    -- 5.7 return "41 57 41 56 41 54 56 57 55 53 48 81 EC 60 08 00 00 C5 F9 7F BC 24 50 08 00 00 C5 F9 7F B4 24 40 08 00 00"
++end
++
++function OnMatchFound(MatchAddress)
++    return MatchAddress
++end
+diff --git a/brickadia/UE4SS_Signatures/GMalloc.lua b/brickadia/UE4SS_Signatures/GMalloc.lua
+new file mode 100644
+index 00000000..638bf9ed
+--- /dev/null
++++ b/brickadia/UE4SS_Signatures/GMalloc.lua
+@@ -0,0 +1,10 @@
++function Register()
++    return "41 89 D0 48 89 CA 48 8B 0D ?? ?? ?? ?? 48 85 C9 74"
++end
++
++function OnMatchFound(MatchAddress)
++    local Mov = MatchAddress + 6
++    local Offset = DerefToInt32(Mov + 3)
++    local Next = Mov + 7
++    return Next + Offset
++end
+diff --git a/brickadia/UE4SS_Signatures/GNatives.lua.bad b/brickadia/UE4SS_Signatures/GNatives.lua.bad
+new file mode 100644
+index 00000000..0c22d899
+--- /dev/null
++++ b/brickadia/UE4SS_Signatures/GNatives.lua.bad
+@@ -0,0 +1,10 @@
++function Register()
++    return "48 89 C8 48 8B 49 ?? 4C 8D 49 ?? 4C 89 48 ?? 0F B6 09 4C 8D 0D ?? ?? ?? ??"
++end
++
++function OnMatchFound(MatchAddress)
++    local MovInstr = MatchAddress + 0x12
++    local Offset = DerefToInt32(MovInstr + 0x3)
++    local RIP = MovInstr + 0x07
++    return RIP + Offset
++end
+\ No newline at end of file
+diff --git a/brickadia/UE4SS_Signatures/GUObjectArray.lua b/brickadia/UE4SS_Signatures/GUObjectArray.lua
+new file mode 100644
+index 00000000..94a1402c
+--- /dev/null
++++ b/brickadia/UE4SS_Signatures/GUObjectArray.lua
+@@ -0,0 +1,10 @@
++function Register()
++    return "48 8D 0D ?? ?? ?? ?? 48 89 F2 E8 ?? ?? ?? ?? 31 C0 88 46 ?? 48 89 F9"
++end
++
++function OnMatchFound(MatchAddress)
++    local Lea = MatchAddress
++    local Offset = DerefToInt32(Lea + 3)
++    local Next = Lea + 7
++    return Next + Offset
++end
+diff --git a/brickadia/UE4SS_Signatures/ProcessLocalScriptFunction.lua b/brickadia/UE4SS_Signatures/ProcessLocalScriptFunction.lua
+new file mode 100644
+index 00000000..437f9436
+--- /dev/null
++++ b/brickadia/UE4SS_Signatures/ProcessLocalScriptFunction.lua
+@@ -0,0 +1,8 @@
++function Register()
++    return "41 57 41 56 56 57 55 53 48 83 EC 68 4C 89 C6 48 89 D7 48 8B 05 ?? ?? ?? ?? 48 31 E0 48 89 44 24 60 4C 8B 72 ?? 48 8B 42 ?? 80 38 04 0F 94"
++    --5.7 return "41 57 41 56 56 57 55 53 48 83 EC 68 4C 89 C6 48 89 D7 48 8B 05 ?? ?? ?? ?? 48 31 E0 48 89 44 24 60 4C 8B 72 ?? 48 8B 42 ?? 80 38 04"
++end
++
++function OnMatchFound(MatchAddress)
++    return MatchAddress
++end
+diff --git a/brickadia/UE4SS_Signatures/StaticConstructObject.lua b/brickadia/UE4SS_Signatures/StaticConstructObject.lua
+new file mode 100644
+index 00000000..fc8e7d0f
+--- /dev/null
++++ b/brickadia/UE4SS_Signatures/StaticConstructObject.lua
+@@ -0,0 +1,11 @@
++function Register()
++    -- StaticConstructObject_Internal(const FStaticConstructObjectParameters&), from its entry.
++    -- Matches once in both the client and the server exe. Frame sizes, the stack cookie's
++    -- RIP displacement and branch/call offsets are wildcards; the tail is the
++    -- ClassFlags & (CLASS_Native | CLASS_Intrinsic) = 0x10000080 test.
++    return "41 57 41 56 56 57 55 53 48 81 EC ?? ?? 00 00 C5 F8 29 B4 24 ?? ?? 00 00 48 89 CE 48 8B 05 ?? ?? ?? ?? 48 31 E0 48 89 84 24 ?? ?? 00 00 48 8B 19 48 8B 51 08 44 8B 49 18 4C 8B 79 28 44 8B 71 70 4D 85 FF 74 ?? 49 8B 4F 10 48 63 43 38 3B 41 38 7E ?? 41 F6 C1 10 75 ?? E8 ?? ?? ?? ?? F7 83 ?? ?? 00 00 80 00 00 10"
++end
++
++function OnMatchFound(MatchAddress)
++    return MatchAddress
++end
+diff --git a/brickadia/VTableLayout.ini b/brickadia/VTableLayout.ini
+new file mode 100644
+index 00000000..3fb89ff6
+--- /dev/null
++++ b/brickadia/VTableLayout.ini
+@@ -0,0 +1,363 @@
++[UObjectBase]
++; void* __vecDelDtor(uint32)
++__vecDelDtor
++; void RegisterDependencies()
++RegisterDependencies
++; void DeferredRegister(UClass*, const wchar_t*, const wchar_t*)
++DeferredRegister
++; FName GetFNameForStatID() const
++GetFNameForStatID
++
++[UObjectBaseUtility]
++; void* __vecDelDtor(uint32)
++__vecDelDtor
++; bool CanBeClusterRoot() const
++CanBeClusterRoot
++; bool CanBeInCluster() const
++CanBeInCluster
++; void CreateCluster()
++CreateCluster
++; void OnClusterMarkedAsPendingKill()
++OnClusterMarkedAsPendingKill
++; UE::Core::FVersePath GetVersePath() const
++GetVersePath
++
++[UObject]
++; void* __vecDelDtor(uint32)
++__vecDelDtor
++; FString GetDetailedInfoInternal() const
++GetDetailedInfoInternal
++; void PostInitProperties()
++PostInitProperties
++; void PostReinitProperties()
++PostReinitProperties
++; void PostCDOContruct()
++PostCDOContruct
++; void PreSaveRoot(FObjectPreSaveRootContext)
++PreSaveRoot
++; void PostSaveRoot(FObjectPostSaveRootContext)
++PostSaveRoot
++; void PreSave(FObjectPreSaveContext)
++PreSave
++; void CollectSaveOverrides(FObjectCollectSaveOverridesContext)
++CollectSaveOverrides
++; bool ResolveSubobject(const wchar_t*, UObject*&, bool)
++ResolveSubobject
++; bool IsReadyForAsyncPostLoad() const
++IsReadyForAsyncPostLoad
++; void PostLoad()
++PostLoad
++; void PostLoadSubobjects(FObjectInstancingGraph*)
++PostLoadSubobjects
++; bool BR_Unknown()
++BR_Unknown
++; void BeginDestroy()
++BeginDestroy
++; bool IsReadyForFinishDestroy()
++IsReadyForFinishDestroy
++; void FinishDestroy()
++FinishDestroy
++; void Serialize(FStructuredArchiveRecord)
++Serialize__FStructuredArchiveRecord
++; void Serialize(FArchive&)
++Serialize__Ref_FArchive
++; void ShutdownAfterError()
++ShutdownAfterError
++; void PostRename(UObject*, const FName)
++PostRename
++; void PreDuplicate(FObjectDuplicationParameters&)
++PreDuplicate
++; void PostDuplicate(EDuplicateMode::Type)
++PostDuplicate__EDuplicateMode_Type
++; void PostDuplicate(bool)
++PostDuplicate__bool
++; bool NeedsLoadForClient() const
++NeedsLoadForClient
++; bool NeedsLoadForServer() const
++NeedsLoadForServer
++; bool NeedsLoadForTargetPlatform(const ITargetPlatform*) const
++NeedsLoadForTargetPlatform
++; bool NeedsLoadForEditorGame() const
++NeedsLoadForEditorGame
++; bool IsEditorOnly() const
++IsEditorOnly
++; bool HasNonEditorOnlyReferences() const
++HasNonEditorOnlyReferences
++; bool IsPostLoadThreadSafe() const
++IsPostLoadThreadSafe
++; void GetPreloadDependencies(TArray<UObject *,TSizedDefaultAllocator<32> >&)
++GetPreloadDependencies
++; void GetPrestreamPackages(TArray<UObject *,TSizedDefaultAllocator<32> >&)
++GetPrestreamPackages
++; void ExportCustomProperties(FOutputDevice&, uint32)
++ExportCustomProperties
++; void ImportCustomProperties(const wchar_t*, FFeedbackContext*)
++ImportCustomProperties
++; void PostEditImport()
++PostEditImport
++; void PostReloadConfig(FProperty*)
++PostReloadConfig
++; bool Rename(const wchar_t*, UObject*, uint32)
++Rename
++; FString GetDesc()
++GetDesc
++; UWorld* GetWorld() const
++GetWorld
++; bool GetNativePropertyValues(TMap<FString, FString>&, uint32) const
++GetNativePropertyValues
++; void GetResourceSizeEx(FResourceSizeEx&)
++GetResourceSizeEx
++; FName GetExporterName()
++GetExporterName
++; FRestoreForUObjectOverwrite* GetRestoreForUObjectOverwrite()
++GetRestoreForUObjectOverwrite
++; bool AreNativePropertiesIdenticalTo(UObject*) const
++AreNativePropertiesIdenticalTo
++; void GetAssetRegistryTags(TArray<UObject::FAssetRegistryTag,TSizedDefaultAllocator<32> >&) const
++GetAssetRegistryTags_C__Ref_TArray_UObject_FAssetRegistryTag_TSizedDefaultAllocator_32_
++; void GetAssetRegistryTags(FAssetRegistryTagsContext) const
++GetAssetRegistryTags_C__FAssetRegistryTagsContext
++; bool IsAsset() const
++IsAsset
++; FPrimaryAssetId GetPrimaryAssetId() const
++GetPrimaryAssetId
++; bool IsLocalizedResource() const
++IsLocalizedResource
++; bool IsSafeForRootSet() const
++IsSafeForRootSet
++; void TagSubobjects(EObjectFlags)
++TagSubobjects
++; void GetLifetimeReplicatedProps(TArray<FLifetimeProperty,TSizedDefaultAllocator<32> >&) const
++GetLifetimeReplicatedProps
++; void GetReplicatedCustomConditionState(FCustomPropertyConditionState&) const
++GetReplicatedCustomConditionState
++; void RegisterReplicationFragments(UE::Net::FFragmentRegistrationContext&, UE::Net::EFragmentRegistrationFlags)
++RegisterReplicationFragments
++; bool IsNameStableForNetworking() const
++IsNameStableForNetworking
++; bool IsFullNameStableForNetworking() const
++IsFullNameStableForNetworking
++; bool IsSupportedForNetworking() const
++IsSupportedForNetworking
++; void GetSubobjectsWithStableNamesForNetworking(TArray<UObject *,TSizedDefaultAllocator<32> >&)
++GetSubobjectsWithStableNamesForNetworking
++; void PreNetReceive()
++PreNetReceive
++; void PostNetReceive()
++PostNetReceive
++; void PostRepNotifies()
++PostRepNotifies
++; void PreDestroyFromReplication()
++PreDestroyFromReplication
++; void BuildSubobjectMapping(UObject*, TMap<UObject *, UObject *>&) const
++BuildSubobjectMapping
++; const wchar_t* GetConfigOverridePlatform() const
++GetConfigOverridePlatform
++; void OverrideConfigSection(FString&)
++OverrideConfigSection
++; void OverridePerObjectConfigSection(FString&)
++OverridePerObjectConfigSection
++; void ProcessEvent(UFunction*, void*)
++ProcessEvent
++; int32 GetFunctionCallspace(UFunction*, FFrame*)
++GetFunctionCallspace
++; bool CallRemoteFunction(UFunction*, void*, FOutParmRec*, FFrame*)
++CallRemoteFunction
++; bool ProcessConsoleExec(const wchar_t*, FOutputDevice&, UObject*)
++ProcessConsoleExec
++; UClass* RegenerateClass(UClass*, UObject*)
++RegenerateClass
++; void MarkAsEditorOnlySubobject()
++MarkAsEditorOnlySubobject
++; bool CheckDefaultSubobjectsInternal() const
++CheckDefaultSubobjectsInternal
++; void ValidateGeneratedRepEnums(const TArray<FRepRecord,TSizedDefaultAllocator<32> >&) const
++ValidateGeneratedRepEnums
++; void SetNetPushIdDynamic(const uint64)
++SetNetPushIdDynamic
++; uint64 GetNetPushIdDynamic() const
++GetNetPushIdDynamic
++
++[UEngine]
++; void* __vecDelDtor(uint32)
++__vecDelDtor
++; void WorldAdded(UWorld*)
++WorldAdded
++; void WorldDestroyed(UWorld*)
++WorldDestroyed
++; bool IsInitialized() const
++IsInitialized
++; ERHIFeatureLevel::Type GetDefaultWorldFeatureLevel() const
++GetDefaultWorldFeatureLevel
++; void Init(IEngineLoop*)
++Init
++; void Start()
++Start
++; void PreExit()
++PreExit
++; void ReleaseAudioDeviceManager()
++ReleaseAudioDeviceManager
++; void Tick(float, bool)
++Tick
++; void UpdateTimeAndHandleMaxTickRate()
++UpdateTimeAndHandleMaxTickRate
++; double CorrectNegativeTimeDelta(double)
++CorrectNegativeTimeDelta
++; float GetMaxTickRate(float, bool) const
++GetMaxTickRate
++; float GetMaxFPS() const
++GetMaxFPS
++; void SetMaxFPS(const float)
++SetMaxFPS
++; float BR_GetMaxFrogs() const
++BR_GetMaxFrogs
++; void BR_SetMaxFrogs(const float)
++BR_SetMaxFrogs
++; void UpdateRunningAverageDeltaTime(float, bool)
++UpdateRunningAverageDeltaTime
++; bool IsAllowedFramerateSmoothing() const
++IsAllowedFramerateSmoothing
++; bool IsRenderingSuspended() const
++IsRenderingSuspended
++; void OnLostFocusPause(bool)
++OnLostFocusPause
++; bool ShouldThrottleCPUUsage() const
++ShouldThrottleCPUUsage
++; bool IsControllerIdUsingPlatformUserId() const
++IsControllerIdUsingPlatformUserId
++; bool ShouldDrawBrushWireframe(AActor*)
++ShouldDrawBrushWireframe
++; bool GetMapBuildCancelled() const
++GetMapBuildCancelled
++; void SetMapBuildCancelled(bool)
++SetMapBuildCancelled
++; bool AllowSelectTranslucent() const
++AllowSelectTranslucent
++; bool OnlyLoadEditorVisibleLevelsInPIE() const
++OnlyLoadEditorVisibleLevelsInPIE
++; double GetUnifiedTimeBudgetForStreaming(float, bool)
++GetUnifiedTimeBudgetForStreaming
++; void HandleUnifiedStreaming(float)
++HandleUnifiedStreaming
++; bool PreferToStreamLevelsInPIE() const
++PreferToStreamLevelsInPIE
++; int32 GetSpriteCategoryIndex(const FName&)
++GetSpriteCategoryIndex
++; float GetTimeBetweenGarbageCollectionPasses(bool) const
++GetTimeBetweenGarbageCollectionPasses_C__bool
++; void StartFPSChart(const FString&, bool)
++StartFPSChart
++; void StopFPSChart(const FString&)
++StopFPSChart
++; void ProcessToggleFreezeCommand(UWorld*)
++ProcessToggleFreezeCommand
++; void ProcessToggleFreezeStreamingCommand(UWorld*)
++ProcessToggleFreezeStreamingCommand
++; EGarbageCollectionType ShouldForceGarbageCollection()
++ShouldForceGarbageCollection
++; float GetIncrementalGCTimePerFrame()
++GetIncrementalGCTimePerFrame
++; bool HasMultipleLocalPlayers(UWorld*)
++HasMultipleLocalPlayers
++; bool IsSettingUpPlayWorld() const
++IsSettingUpPlayWorld
++; TSharedPtr<SViewport,1> GetGameViewportWidget() const
++GetGameViewportWidget
++; void FocusNextPIEWorld(UWorld*, bool)
++FocusNextPIEWorld
++; void ResetPIEAudioSetting(UWorld*)
++ResetPIEAudioSetting
++; UGameViewportClient* GetNextPIEViewport(UGameViewportClient*)
++GetNextPIEViewport
++; void RemapGamepadControllerIdForPIE(UGameViewportClient*, int32&)
++RemapGamepadControllerIdForPIE
++; void NotifyToolsOfObjectReplacement(const TMap<UObject *, UObject *>&)
++NotifyToolsOfObjectReplacement
++; bool UseSound() const
++UseSound
++; UWorld* CreatePIEWorldByDuplication(FWorldContext&, UWorld*, FString&)
++CreatePIEWorldByDuplication
++; void PostCreatePIEWorld(UWorld*)
++PostCreatePIEWorld
++; bool Experimental_ShouldPreDuplicateMap(const FName) const
++Experimental_ShouldPreDuplicateMap
++; void InitializeAudioDeviceManager()
++InitializeAudioDeviceManager
++; bool InitializeHMDDevice()
++InitializeHMDDevice
++; bool InitializeEyeTrackingDevice()
++InitializeEyeTrackingDevice
++; void RecordHMDAnalytics()
++RecordHMDAnalytics
++; void InitializeObjectReferences()
++InitializeObjectReferences
++; void InitializePortalServices()
++InitializePortalServices
++; void InitializeRunningAverageDeltaTime()
++InitializeRunningAverageDeltaTime
++; void SpawnServerActors(UWorld*)
++SpawnServerActors
++; void HandleNetworkFailure(UWorld*, UNetDriver*, ENetworkFailure::Type, const FString&)
++HandleNetworkFailure
++; void HandleTravelFailure(UWorld*, ETravelFailure::Type, const FString&)
++HandleTravelFailure
++; void HandleNetworkLagStateChanged(UWorld*, UNetDriver*, ENetworkLagState::Type)
++HandleNetworkLagStateChanged
++; bool NetworkRemapPath(UPendingNetGame*, FString&, bool)
++NetworkRemapPath__Ptr_UPendingNetGame__Ref_FString__bool
++; bool NetworkRemapPath(UNetConnection*, FString&, bool)
++NetworkRemapPath__Ptr_UNetConnection__Ref_FString__bool
++; bool HandleOpenCommand(const wchar_t*, FOutputDevice&, UWorld*)
++HandleOpenCommand
++; bool HandleTravelCommand(const wchar_t*, FOutputDevice&, UWorld*)
++HandleTravelCommand
++; bool HandleStreamMapCommand(const wchar_t*, FOutputDevice&, UWorld*)
++HandleStreamMapCommand
++; bool HandleDisconnectCommand(const wchar_t*, FOutputDevice&, UWorld*)
++HandleDisconnectCommand
++; bool HandleReconnectCommand(const wchar_t*, FOutputDevice&, UWorld*)
++HandleReconnectCommand
++; EBrowseReturnVal::Type Browse(FWorldContext&, FURL, FString&)
++Browse
++; void TickWorldTravel(FWorldContext&, float)
++TickWorldTravel
++; bool LoadMap(FWorldContext&, FURL, UPendingNetGame*, FString&)
++LoadMap
++; void RedrawViewports(bool)
++RedrawViewports
++; void TriggerStreamingDataRebuild()
++TriggerStreamingDataRebuild
++; void LoadMapRedrawViewports()
++LoadMapRedrawViewports
++; void CancelAllPending()
++CancelAllPending
++; void CancelPending(UNetDriver*)
++CancelPending__Ptr_UNetDriver
++; void CancelPending(FWorldContext&)
++CancelPending__Ref_FWorldContext
++; void CancelPending(UWorld*, UPendingNetGame*)
++CancelPending__Ptr_UWorld__Ptr_UPendingNetGame
++; bool WorldIsPIEInNewViewport(UWorld*)
++WorldIsPIEInNewViewport
++; void CheckAndHandleStaleWorldObjectReferences(FWorldContext*)
++CheckAndHandleStaleWorldObjectReferences
++; void DestroyWorldContext(UWorld*)
++DestroyWorldContext
++; bool AreEditorAnalyticsEnabled() const
++AreEditorAnalyticsEnabled
++; void CreateStartupAnalyticsAttributes(TArray<FAnalyticsEventAttribute,TSizedDefaultAllocator<32> >&) const
++CreateStartupAnalyticsAttributes
++; bool IsAutosaving(const EPackageAutoSaveType) const
++IsAutosaving
++; bool ShouldDoAsyncEndOfFrameTasks() const
++ShouldDoAsyncEndOfFrameTasks
++; void MovePendingLevel(FWorldContext&)
++MovePendingLevel
++; bool ShouldShutdownWorldNetDriver()
++ShouldShutdownWorldNetDriver
++; void HandleBrowseToDefaultMapFailure(FWorldContext&, const FString&, const FString&)
++HandleBrowseToDefaultMapFailure
++; void HandleNetworkFailure_NotifyGameInstance(UWorld*, UNetDriver*, ENetworkFailure::Type)
++HandleNetworkFailure_NotifyGameInstance
++; void HandleTravelFailure_NotifyGameInstance(UWorld*, ETravelFailure::Type)
++HandleTravelFailure_NotifyGameInstance
+\ No newline at end of file
+diff --git a/deps/first/LuaRaw/xmake.lua b/deps/first/LuaRaw/xmake.lua
+index 07d0c71d..42822ae2 100644
+--- a/deps/first/LuaRaw/xmake.lua
++++ b/deps/first/LuaRaw/xmake.lua
+@@ -12,6 +12,12 @@ target(projectName)
+     set_exceptions("cxx")
+     add_rules("ue4ss.dependency")
+     add_includedirs("include", { public = true })
++    -- UE4SS.dll exports Lua's C API (lua_*, luaL_*), so a C++ mod that defines
++    -- LUA_BUILD_AS_DLL imports it from there and runs on the same Lua as the states it
++    -- is handed. Linked into the mod, a second copy has its own statics (the empty
++    -- table node, the string metatable) and corrupts those states. UE4SS's own code
++    -- leaves the define off and links these functions directly.
++    add_defines("LUA_BUILD_AS_DLL")
+     add_headerfiles("include/**.hpp")
+     add_options("lua_compile_as_cpp")
+ 
+diff --git a/deps/third-repo/packages/r/raw_pdb/xmake.lua b/deps/third-repo/packages/r/raw_pdb/xmake.lua
+index 9f74ce0a..a9935be4 100644
+--- a/deps/third-repo/packages/r/raw_pdb/xmake.lua
++++ b/deps/third-repo/packages/r/raw_pdb/xmake.lua
+@@ -1,18 +1,52 @@
+ package("raw_pdb")
+-    add_urls("git@github.com:MolecularMatters/raw_pdb.git")
+-    add_urls("https://github.com/MolecularMatters/raw_pdb.git")
++set_homepage("https://github.com/MolecularMatters/raw_pdb")
++set_description("A C++11 library for reading Microsoft Program DataBase PDB files")
++set_license("BSD-2-Clause")
+ 
+-    add_versions("v1.0.0", "8c6a7146393c83d27fa101e8bc8017f2a7f151df")
++add_urls("https://github.com/MolecularMatters/raw_pdb.git")
+ 
+-    add_deps("cmake")
+-    
+-    on_install(function (package)
+-        local configs = {}
+-        table.insert(configs, "-DCMAKE_BUILD_TYPE=" .. (package:debug() and "Debug" or "Release"))
+-        table.insert(configs, "-DBUILD_SHARED_LIBS=OFF")
++add_versions("2024.08.27", "3d6ca630f7527716fd3345cbfc5e043c67bfd2a1")
++add_versions("2022.10.17", "e6f9d2104025ad152d68517b3f4c31cc7c2334a4")
++
++add_deps("cmake")
++
++on_install("!macosx and !iphoneos", function (package)
++    local configs = {"-DRAWPDB_BUILD_EXAMPLES=OFF"}
++    table.insert(configs, "-DCMAKE_BUILD_TYPE=" .. (package:is_debug() and "Debug" or "Release"))
++    table.insert(configs, "-DBUILD_SHARED_LIBS=" .. (package:config("shared") and "ON" or "OFF"))
++    if package:is_plat("windows") and package:config("shared") then
++        table.insert(configs, "-DCMAKE_WINDOWS_EXPORT_ALL_SYMBOLS=ON")
++    end
++
++    if package:version():ge("2024.08.27") then
++        io.replace("src/CMakeLists.txt", "if (UNIX)", "if(1)", {plain = true})
+         import("package.tools.cmake").install(package, configs)
++        if is_host("windows") then
++            os.trycp("raw_pdb.natvis", package:installdir("include/natvis"))
++        end
++    else
++        io.replace("src/CMakeLists.txt", "add_subdirectory(Examples)", "", {plain = true})
++        import("package.tools.cmake").build(package, configs)
+ 
+         os.cp("src/*.h", package:installdir("include"))
+         os.cp("src/Foundation/*.h", package:installdir("include/Foundation"))
+-    end)
+-package_end()
+\ No newline at end of file
++        os.trycp("**.a", package:installdir("lib"))
++        os.trycp("**.so", package:installdir("lib"))
++        os.trycp("**.dylib", package:installdir("lib"))
++        os.trycp("**.dll", package:installdir("bin"))
++        os.trycp("**.lib", package:installdir("lib"))
++        if package:config("shared") then
++            os.trycp("**.pdb", package:installdir("bin"))
++        else
++            os.trycp("**.pdb", package:installdir("lib"))
++        end
++    end
++end)
++
++on_test(function (package)
++    if package:version():ge("2024.08.27") then
++        assert(package:has_cxxfuncs("PDB::ValidateFile(0, 0)", {includes = {"cstddef", "raw_pdb/PDB.h"}}))
++    else
++        assert(package:has_cxxfuncs("PDB::ValidateFile(0)", {includes = "PDB.h"}))
++    end
++end)
+\ No newline at end of file
+diff --git a/justfile b/justfile
+new file mode 100644
+index 00000000..30a02e2d
+--- /dev/null
++++ b/justfile
+@@ -0,0 +1,52 @@
++set windows-shell := ["powershell", "-NoProfile", "-Command"]
++
++# --- Config ---------------------------------------------------------------
++
++# Brickadia game binaries dir (where the .exe + proxy DLL live)
++game_dir := "C:/Program Files (x86)/Steam/steamapps/common/BrickadiaStaging/Brickadia/Binaries/Win64"
++
++# UE4SS build mode + resulting binaries dir
++build_mode := "Game__Shipping__Win64"
++bin        := "Binaries" / build_mode
++
++# --------------------------------------------------------------------------
++
++# List available recipes
++default:
++    @just --list
++
++# Build UE4SS from source (only needed after changing C++ source).
++# Builds just the UE4SS target (+deps); skips optional sample cppmods
++# like KismetDebuggerMod that don't build cleanly and aren't needed.
++build:
++    xmake f -m "{{build_mode}}" -y
++    xmake build UE4SS
++
++# Assemble the dev UE4SS layout and copy it into the Brickadia install.
++# Pulls: built UE4SS.dll + dwmapi proxy, standard Lua mods (assets/Mods),
++# and the Brickadia overlay (settings, layouts, signatures) from brickadia/.
++install:
++    pwsh -NoProfile -ExecutionPolicy Bypass -File tools/brickadia/install.ps1 -Game '{{game_dir}}' -Bin '{{bin}}'
++
++# Build, then install
++reinstall: build install
++
++# Remove UE4SS from the Brickadia install
++uninstall:
++    Remove-Item (Join-Path '{{game_dir}}' 'dwmapi.dll') -Force -EA SilentlyContinue; Remove-Item (Join-Path '{{game_dir}}' 'ue4ss') -Recurse -Force -EA SilentlyContinue; Write-Host 'Removed UE4SS from {{game_dir}}'
++
++# Launch Brickadia directly (engine init is enough to test UE4SS injection)
++run:
++    Start-Process '{{game_dir}}/BrickadiaSteam.exe'
++
++# Print the tail of the UE4SS log
++log:
++    $f = Join-Path '{{game_dir}}' 'ue4ss/UE4SS.log'; if (Test-Path $f) { Get-Content $f -Tail 80 } else { Write-Host "No log yet at $f" }
++
++# Follow the UE4SS log live
++logf:
++    Get-Content (Join-Path '{{game_dir}}' 'ue4ss/UE4SS.log') -Tail 80 -Wait
++
++# Show what is currently installed in the game dir
++status:
++    $u = Join-Path '{{game_dir}}' 'ue4ss'; Write-Host "dwmapi.dll : $(Test-Path (Join-Path '{{game_dir}}' 'dwmapi.dll'))"; Write-Host "ue4ss/     : $(Test-Path $u)"; if (Test-Path $u) { Get-ChildItem $u | Format-Table Mode, Length, Name -AutoSize }
+diff --git a/tools/brickadia/install.ps1 b/tools/brickadia/install.ps1
+new file mode 100644
+index 00000000..44d4af52
+--- /dev/null
++++ b/tools/brickadia/install.ps1
+@@ -0,0 +1,50 @@
++#requires -Version 5.1
++<#
++.SYNOPSIS
++    Assemble the dev UE4SS layout and copy it into a Brickadia install.
++.DESCRIPTION
++    Pulls the built UE4SS.dll + dwmapi proxy, the standard Lua mods
++    (assets/Mods), and the Brickadia (UE5.8) overlay (settings, layouts,
++    signatures) from brickadia/, into <Game>/ue4ss.
++#>
++param(
++    [Parameter(Mandatory)] [string] $Game,   # Brickadia Binaries/Win64 dir
++    [Parameter(Mandatory)] [string] $Bin     # UE4SS build output dir
++)
++
++$ErrorActionPreference = 'Stop'
++
++# Run relative to the repo root (two levels up from tools/brickadia)
++$repo = Resolve-Path (Join-Path $PSScriptRoot '..\..')
++Set-Location $repo
++
++$ue4ss = Join-Path $Game 'ue4ss'
++
++if (-not (Test-Path (Join-Path $Bin 'UE4SS/UE4SS.dll'))) {
++    throw "UE4SS.dll not found in $Bin - run 'just build' first"
++}
++if (-not (Test-Path $Game)) { throw "Game dir not found: $Game" }
++
++# Clean slate for the ue4ss working dir
++if (Test-Path $ue4ss) { Remove-Item $ue4ss -Recurse -Force }
++New-Item -ItemType Directory -Force -Path $ue4ss | Out-Null
++
++# Proxy loader sits next to the game exe
++Copy-Item (Join-Path $Bin 'proxy/dwmapi.dll') (Join-Path $Game 'dwmapi.dll') -Force
++
++# Core dll (+ pdb for dev symbols / crash dumps)
++Copy-Item (Join-Path $Bin 'UE4SS/UE4SS.dll') $ue4ss -Force
++if (Test-Path (Join-Path $Bin 'UE4SS/UE4SS.pdb')) {
++    Copy-Item (Join-Path $Bin 'UE4SS/UE4SS.pdb') $ue4ss -Force
++}
++
++# Standard built-in Lua mods (console, modloader, keybinds, etc.)
++Copy-Item 'assets/Mods' $ue4ss -Recurse -Force
++
++# Brickadia (UE5.8) overlay
++Copy-Item 'brickadia/UE4SS-settings.ini'       $ue4ss -Force
++Copy-Item 'brickadia/MemberVariableLayout.ini' $ue4ss -Force
++Copy-Item 'brickadia/VTableLayout.ini'         $ue4ss -Force
++Copy-Item 'brickadia/UE4SS_Signatures'         $ue4ss -Recurse -Force
++
++Write-Host "Installed UE4SS -> $ue4ss"
+diff --git a/tools/xmakescripts/rules/build_rules.lua b/tools/xmakescripts/rules/build_rules.lua
+index aa2abb29..1d765369 100644
+--- a/tools/xmakescripts/rules/build_rules.lua
++++ b/tools/xmakescripts/rules/build_rules.lua
+@@ -65,7 +65,11 @@ local PLATFORM_TYPES = {
+             "OVERRIDE_PLATFORM_HEADER_NAME=Windows",
+             "UBT_COMPILED_PLATFORM=Win64",
+             "UNICODE",
+-            "_UNICODE"
++            "_UNICODE",
++            -- Target Windows 10. WindowsPlatform.hpp #errors when WINVER <= 0x600
++            -- and nothing pulls in <sdkddkver.h> before that check, so set it here.
++            "WINVER=0x0A00",
++            "_WIN32_WINNT=0x0A00"
+         },
+ 
+     }

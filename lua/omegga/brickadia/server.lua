@@ -35,13 +35,16 @@ function server.world()
         if w then name = w end
     end
     if name then return name end
+    local cmd
     local f = io.open("/proc/self/cmdline", "rb")
     if f then
-        local cmd = f:read("a"):gsub("%z", " ")
+        cmd = f:read("a"):gsub("%z", " ")
         f:close()
-        name = cmd:match('%-World="([^"]+)"') or cmd:match("%-World=(%S+)")
+    else
+        -- Windows has no /proc; the engine keeps the arguments it was started with
+        cmd = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary"):GetCommandLine():ToString()
     end
-    return name
+    return cmd:match('%-World="([^"]+)"') or cmd:match("%-World=(%S+)")
 end
 
 --- The game build ("Release-EA3-CL-16507"): its branch and changelist.
