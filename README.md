@@ -29,8 +29,8 @@ at another host, which must serve the `.sha256` files too. You can also build bo
 The assets are named by platform and content key (`PLATFORMS` in `src/runtime-keys.ts`):
 `libUE4SS-<key>.so` and `BrickadiaBridge-<key>.so` for Linux, and `UE4SS-win64-<key>.dll`,
 `dwmapi-win64-<key>.dll` (the proxy that loads UE4SS into the server) and
-`BrickadiaBridge-win64-<key>.dll` for Windows. The release has no Windows builds yet; on
-Windows `setup.sh` says so and the server starts without UE4SS.
+`BrickadiaBridge-win64-<key>.dll` for Windows. When the release has no build yet for the
+source, `setup.sh` says so and the server starts without UE4SS.
 
 Put mods in `data/Mods/`, the same as any UE4SS install (`mods.txt`, or an `enabled.txt` in
 each mod). Other omegga plugins can ship UE4SS mods in their own `mods/` folder and they get
