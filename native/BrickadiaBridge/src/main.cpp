@@ -752,7 +752,9 @@ namespace
     {
         uint32_t ready_offset;     // cmp byte [registry + X], 0: the registry is set up
         uint32_t state_offset;     // cmp dword [registry + Y], 3: 3 is shutting down
-        uint32_t receivers_offset; // lea reg, [registry + Z]: the receiver map
+        uint32_t receivers_offset; // the receiver map: registry + Z, or [registry + P] + Z
+        uint32_t receivers_owner;  // P when the map is in an object the registry points to
+        bool receivers_indirect;
         uintptr_t types;           // the global holding the type table: { +0x10 data, +0x18 num }
         const uint8_t* receiver_class;
         uintptr_t enqueue;         // enqueue(type, const ResolvedHandle*, payload)
@@ -808,13 +810,82 @@ namespace
         return out;
     }
 
+    // A plain [base + disp] operand on a general register (not rsp or rip), no index.
+    auto field_of(const Decoded& c, int i) -> bool
+    {
+        return c.is_mem(i) && c.ops[i].mem.index == ZYDIS_REGISTER_NONE && c.base(i) != ZYDIS_REGISTER_NONE &&
+               c.base(i) != ZYDIS_REGISTER_RSP && c.base(i) != ZYDIS_REGISTER_RIP;
+    }
+
+    // The last instruction before `before` (within `window`) that writes register `r`.
+    auto last_write(const std::vector<Decoded>& code, size_t before, ZydisRegister r, size_t window) -> const Decoded*
+    {
+        for (size_t j = before; j-- > 0 && before - j <= window;)
+        {
+            const auto& c = code[j];
+            if (c.is_reg(0) && c.reg(0) == r && (c.ops[0].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) return &c;
+        }
+        return nullptr;
+    }
+
+    // The receiver map, from the add of its elements (first qword) to an index
+    // the hash lookup found, `add r64, [M]`, and how M was built:
+    //   lea M, [reg + Z]                        the map is in the registry, at Z
+    //   mov M, Z; add M, [reg + P]              the map is at Z in the object at
+    //   mov B, [reg + P]; lea M, [B + Z]        registry + P (the dispatcher loads
+    //   mov M, [reg + P]; add M, Z              that pointer first)
+    auto find_receiver_map(const std::vector<Decoded>& code, Dispatcher& d) -> bool
+    {
+        constexpr size_t WINDOW = 64;
+        auto loaded = [](const Decoded* c) {
+            return c && c->insn.mnemonic == ZYDIS_MNEMONIC_MOV && c->ops[0].size == 64 && field_of(*c, 1) && c->disp(1) > 0;
+        };
+        for (size_t i = 0; i < code.size(); ++i)
+        {
+            const auto& a = code[i];
+            if (a.insn.mnemonic != ZYDIS_MNEMONIC_ADD || !a.is_reg(0) || a.ops[0].size != 64 || !field_of(a, 1) || a.disp(1) != 0) continue;
+            auto map = a.base(1);
+            const Decoded* m = last_write(code, i, map, WINDOW);
+            if (!m) continue;
+            size_t at = static_cast<size_t>(m - code.data());
+            if (m->insn.mnemonic == ZYDIS_MNEMONIC_LEA && field_of(*m, 1) && m->disp(1) > 0)
+            {
+                const Decoded* b = last_write(code, at, m->base(1), WINDOW);
+                d.receivers_indirect = loaded(b);
+                d.receivers_owner = d.receivers_indirect ? static_cast<uint32_t>(b->disp(1)) : 0;
+                d.receivers_offset = static_cast<uint32_t>(m->disp(1));
+                return true;
+            }
+            if (m->insn.mnemonic == ZYDIS_MNEMONIC_ADD && m->ops[0].size == 64 && field_of(*m, 1) && m->disp(1) > 0)
+            {
+                const Decoded* z = last_write(code, at, map, WINDOW);
+                if (!z || z->insn.mnemonic != ZYDIS_MNEMONIC_MOV || !z->is_imm(1) || z->ops[1].imm.value.s <= 0) continue;
+                d.receivers_indirect = true;
+                d.receivers_owner = static_cast<uint32_t>(m->disp(1));
+                d.receivers_offset = static_cast<uint32_t>(z->ops[1].imm.value.u);
+                return true;
+            }
+            if (m->insn.mnemonic == ZYDIS_MNEMONIC_ADD && m->ops[0].size == 64 && m->is_imm(1) && m->ops[1].imm.value.s > 0)
+            {
+                const Decoded* b = last_write(code, at, map, WINDOW);
+                if (!loaded(b)) continue;
+                d.receivers_indirect = true;
+                d.receivers_owner = static_cast<uint32_t>(b->disp(1));
+                d.receivers_offset = static_cast<uint32_t>(m->ops[1].imm.value.u);
+                return true;
+            }
+        }
+        return false;
+    }
+
     // The dispatcher's parts, found by what its instructions do rather than where
     // they sit, so code moving inside it doesn't matter:
     // - ready and state: its first byte compare of [registry + X] with 0, and its
     //   first dword compare of [registry + Y] with 3;
     // - the sender is a ResolvedHandle: it loads the handle from [sender + 0x14];
-    // - the receiver map: the lea [reg + Z] whose result's first qword (the map's
-    //   elements) is added to a found index;
+    // - the receiver map: the register whose first qword (the map's elements) is
+    //   added to a found index, built in the registry (lea [reg + Z]) or in an
+    //   object the registry points to (find_receiver_map);
     // - the inline resolve: it uses the component storage, the page trailer's
     //   stride (+0xFFF0) and reciprocal (+0xFFF8), and tests the slot's flag at +6;
     // - the receiver class (found by name) at its last use, then the first direct
@@ -822,13 +893,20 @@ namespace
     //   and handle are stored at the ResolvedHandle offsets;
     // - the type table: the last rip-relative qword load before that class use
     //   other than the storage.
+    // what the last search for the dispatcher's parts didn't find, for the log
+    std::string g_dispatcher_miss;
+
     auto find_dispatcher_parts_uncached() -> std::optional<Dispatcher>
     {
+        auto miss = [](std::string why) -> std::optional<Dispatcher> {
+            g_dispatcher_miss = std::move(why);
+            return std::nullopt;
+        };
         auto fn = find_dispatcher();
         auto* storage = component_storage();
         auto* cls = reinterpret_cast<const uint8_t*>(
                 UObjectGlobals::StaticFindObject<UClass*>(nullptr, nullptr, STR("/Script/Brickadia.BrickComponentType_Event_Custom")));
-        if (!fn || !storage || !cls) return std::nullopt;
+        if (!fn || !storage || !cls) return miss(!fn ? "no dispatcher" : !storage ? "no component storage" : "no receiver class");
         auto code = decode_function(fn, 0x2000);
 #ifdef _WIN32
         constexpr ZydisRegister ARG0 = ZYDIS_REGISTER_RCX, ARG3 = ZYDIS_REGISTER_R9;
@@ -877,26 +955,23 @@ namespace
             {
                 flag = true;
             }
-            if (!d.receivers_offset && m == ZYDIS_MNEMONIC_LEA && c.is_mem(1) && c.ops[1].mem.index == ZYDIS_REGISTER_NONE &&
-                c.base(1) != ZYDIS_REGISTER_RSP && c.base(1) != ZYDIS_REGISTER_RIP && c.disp(1) > 0)
-            {
-                auto map = c.reg(0);
-                for (size_t j = i + 1; j < code.size() && j < i + 64; ++j)
-                {
-                    const auto& a = code[j];
-                    if (a.insn.mnemonic == ZYDIS_MNEMONIC_ADD && a.is_reg(0) && a.ops[0].size == 64 && a.mem_at(1, map, 0))
-                    {
-                        d.receivers_offset = static_cast<uint32_t>(c.disp(1));
-                        break;
-                    }
-                }
-            }
         }
-        if (!ready || !state || !sender || !d.receivers_offset || !uses_storage || !stride || !reciprocal || !flag || !class_use) return std::nullopt;
+        bool receivers = find_receiver_map(code, d);
+        if (!ready || !state || !sender || !receivers || !uses_storage || !stride || !reciprocal || !flag || !class_use)
+        {
+            std::string why;
+            for (auto [found, what] : {std::pair{ready, "ready check"}, {state, "state check"}, {sender, "resolved sender"},
+                                       {receivers, "receiver map"}, {uses_storage, "component storage use"}, {stride, "stride read"},
+                                       {reciprocal, "reciprocal read"}, {flag, "slot flag test"}, {class_use != 0, "receiver class use"}})
+            {
+                if (!found) why += (why.empty() ? "no " : ", ") + std::string{what};
+            }
+            return miss(why);
+        }
         // enqueue: the first direct call after the receiver class check
         size_t call = class_use + 1;
         while (call < code.size() && code[call].insn.mnemonic != ZYDIS_MNEMONIC_CALL) ++call;
-        if (call >= code.size() || !code[call].is_imm(0)) return std::nullopt;
+        if (call >= code.size() || !code[call].is_imm(0)) return miss("no enqueue call");
         d.enqueue = code[call].target(0);
         // its ResolvedHandle argument: lea reg, [rsp + R] just before the call
         int64_t resolved = -1;
@@ -909,7 +984,7 @@ namespace
                 break;
             }
         }
-        if (resolved < 0) return std::nullopt;
+        if (resolved < 0) return miss("no ResolvedHandle argument");
         // every field the bridge fills is stored there, at its size
         auto stored = [&](int64_t at, uint16_t bits) {
             return std::any_of(code.begin(), code.end(), [&](const Decoded& c) {
@@ -919,7 +994,7 @@ namespace
         if (!stored(offsetof(ResolvedHandle, registry), 64) || !stored(offsetof(ResolvedHandle, type), 64) ||
             !stored(offsetof(ResolvedHandle, brick), 32) || !stored(offsetof(ResolvedHandle, handle), 64))
         {
-            return std::nullopt;
+            return miss("the ResolvedHandle isn't filled in as expected");
         }
         for (size_t j = class_use; j-- > 0;)
         {
@@ -936,7 +1011,7 @@ namespace
         auto in_text = [&](uintptr_t a) {
             return a >= reinterpret_cast<uintptr_t>(text) && a < reinterpret_cast<uintptr_t>(text) + size;
         };
-        if (!d.types || !in_text(d.enqueue) || d.enqueue == fn) return std::nullopt;
+        if (!d.types || !in_text(d.enqueue) || d.enqueue == fn) return miss(!d.types ? "no type table" : "the enqueue call isn't to game code");
         d.receiver_class = cls;
         return d;
     }
@@ -981,7 +1056,11 @@ namespace
         if (!registry) lua.throw_error("__custom_event_post: no registry");
         if (values.size() != EVENT_VALUES * WIRE_VALUE_SIZE) lua.throw_error("__custom_event_post: needs 8 wire values (320 bytes)");
         const Dispatcher* d = find_dispatcher_parts();
-        if (!d) lua.throw_error("__custom_event_post: the custom event dispatcher's layout isn't the one this bridge knows");
+        if (!d)
+        {
+            lua.throw_error("__custom_event_post: the custom event dispatcher's layout isn't the one this bridge knows (" + g_dispatcher_miss +
+                            ")");
+        }
         auto* reg = reinterpret_cast<uint8_t*>(registry);
         if (reg[d->ready_offset] == 0) lua.throw_error("__custom_event_post: the registry isn't ready");
         FName name{name_text.c_str(), FNAME_Add};
@@ -999,11 +1078,16 @@ namespace
         int delivered = 0;
         int32_t state;
         std::memcpy(&state, reg + d->state_offset, 4);
-        const uint8_t* map = reg + d->receivers_offset;
-        const uint8_t* elements;
-        int32_t num;
-        std::memcpy(&elements, map, 8);
-        std::memcpy(&num, map + 8, 4);
+        const uint8_t* owner = reg;
+        if (d->receivers_indirect) std::memcpy(&owner, reg + d->receivers_owner, 8);
+        const uint8_t* map = owner ? owner + d->receivers_offset : nullptr;
+        const uint8_t* elements = nullptr;
+        int32_t num = 0;
+        if (map)
+        {
+            std::memcpy(&elements, map, 8);
+            std::memcpy(&num, map + 8, 4);
+        }
         for (int32_t i = 0; state != 3 && elements && i < num; ++i)
         {
             const uint8_t* e = elements + static_cast<size_t>(i) * 0x48;
@@ -2651,10 +2735,11 @@ namespace
         const Dispatcher* parts = find_dispatcher_parts();
         const std::pair<const char*, std::string> found[] = {
                 {"custom event dispatcher", find_dispatcher() ? hex(find_dispatcher()) : ""},
-                {"custom event receivers", parts ? "enqueue " + hex(parts->enqueue) + ", types " + hex(parts->types) + ", registry +" +
-                                                           hex(parts->receivers_offset) + " +" + hex(parts->state_offset) + " +" +
-                                                           hex(parts->ready_offset)
-                                                 : ""},
+                {"custom event receivers",
+                 parts ? "enqueue " + hex(parts->enqueue) + ", types " + hex(parts->types) + ", registry " +
+                                 (parts->receivers_indirect ? "[+" + hex(parts->receivers_owner) + "]" : std::string{}) + "+" +
+                                 hex(parts->receivers_offset) + " +" + hex(parts->state_offset) + " +" + hex(parts->ready_offset)
+                       : ""},
                 {"transaction get-or-create", find_tx_get() ? hex(find_tx_get()) : ""},
                 {"BRPlayerState::HasPermission", find_has_permission() ? hex(find_has_permission()) : ""},
                 {"component storage", component_storage() ? hex(reinterpret_cast<uintptr_t>(component_storage())) : ""},
@@ -2670,6 +2755,10 @@ namespace
             {
                 Output::send(STR("[BrickadiaBridge] {} at {}\n"), ensure_str(std::string{name}), ensure_str(where));
             }
+        }
+        if (!parts && !g_dispatcher_miss.empty())
+        {
+            Output::send<LogLevel::Warning>(STR("[BrickadiaBridge] custom event receivers: {}\n"), ensure_str(g_dispatcher_miss));
         }
     }
 

@@ -147,9 +147,20 @@ export function verifyPeSignatures(pe: Pe, sigDir: string): SymbolReport[] {
   });
 }
 
-/** True when every Windows signature resolved: UE4SS has no other source there. */
+/**
+ * Windows signatures UE4SS can start without. When one misses, nothing is
+ * written for it and UE4SS logs that it wasn't found. Without GNatives, Lua
+ * hooks on native functions that Blueprint code calls get the caller's frame
+ * instead of the function's parameters.
+ */
+export const OPTIONAL_PE = new Set(['GNatives']);
+
+/**
+ * True when every Windows signature resolved, apart from the optional ones:
+ * UE4SS has no other source there.
+ */
 export function usablePe(reports: SymbolReport[]) {
-  return reports.length > 0 && reports.every(r => r.status === 'verified');
+  return reports.length > 0 && reports.every(r => r.status === 'verified' || OPTIONAL_PE.has(r.symbol));
 }
 
 /** True when every required symbol resolves to something usable. */

@@ -128,6 +128,14 @@ test('a signature that misses, hits two functions or lands mid-function needs a 
   assert.ok(!usablePe(reports));
 });
 
+test('a missing optional Windows signature still lets UE4SS start', () => {
+  const reports = verifyPeSignatures(new Pe(writePe()), sigDir({ GNatives: entry('12 34 56 78 9A') }));
+  const by = Object.fromEntries(reports.map(r => [r.symbol, r]));
+  assert.equal(by.GNatives.status, 'unresolved');
+  assert.equal(by.FName_ToString.status, 'verified');
+  assert.ok(usablePe(reports));
+});
+
 // Needs the real Windows server exe, which can't be redistributed:
 //   GAME_BINARY_WIN=<...>\Brickadia\Binaries\Win64\BrickadiaServer-Win64-Shipping.exe npm test
 const binary = process.env.GAME_BINARY_WIN;

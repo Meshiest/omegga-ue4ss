@@ -220,8 +220,10 @@ How BR uses it (`BR.event.custom`, `on_custom`):
   (`__custom_event_post`). From the game thread, outside the circuit tick, with
   `FindFirstOf("BRRegistry")`, it builds the key itself: `(name, 1, -1)` for a global event, or
   `(name, 0, owner)` for a targeted one, since the scope a sender contributes is its brick's
-  owner index. The map at `reg+0x3d0` and each entry's target map are dense (entries
-  `0..Num-1` are all live), so they are scanned rather than hashed. Each receiver handle is
+  owner index. The receiver map (`reg+0x3d0` in the build above; in the EA4 build it sits in an
+  object the registry points to, so the dispatcher loads that pointer first) and each entry's
+  target map are dense (entries `0..Num-1` are all live), so they are scanned rather than
+  hashed. Each receiver handle is
   resolved as the dispatcher resolves it and queued through the enqueue function it calls.
   The bridge decodes the dispatcher's instructions (Zydis) and finds the registry offsets, the
   enqueue call, the type table and the `ResolvedHandle` layout by what the instructions do,

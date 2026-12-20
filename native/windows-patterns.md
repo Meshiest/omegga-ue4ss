@@ -15,7 +15,7 @@ The RVAs are this exe's, for orientation; nothing uses them. At startup the mod 
 ## 1. Custom event dispatcher (`find_dispatcher`)
 
 `dispatch(UBRRegistry*, FName name, int32 target, const ResolvedHandle* sender, payload*)`,
-RVA 0x6421C50.
+RVA 0x640C9A0.
 
 - Confirmed by:
   - Its only caller is the Send Custom Event gate's execution, which passes the gate's name
@@ -42,16 +42,20 @@ instructions do. Linux uses the same code with SysV registers.
 
 | What | Found as | Windows (Linux) |
 | --- | --- | --- |
-| ready check | first `cmp byte [rcx+X], 0` | X = 0x72C (0x724) |
-| state check | first `cmp dword [rcx+Y], 3` | Y = 0x728 (0x720) |
+| ready check | first `cmp byte [rcx+X], 0` | X = 0x49C (0x724) |
+| state check | first `cmp dword [rcx+Y], 3` | Y = 0x498 (0x720) |
 | sender is resolved | `mov r64, [r9+0x14]` (Linux `[rcx+0x14]`): the handle | |
-| receiver map | the `lea reg, [base+Z]` whose result's first qword is added to a found index | Z = 0x698 (0x690) |
+| receiver map | the register whose first qword is added to a found index (`add r64, [M]`), traced back to how it was built (below) | [registry+0x568]+0x110 (0x690) |
 | inline resolve | a load of the component storage global, `+0xFFF0` (stride) and `+0xFFF8` (reciprocal) reads, `test byte [slot+6], 1` | |
 | receiver class | `BrickComponentType_Event_Custom`, found by name, at its last use in the code (`lea` of cls+0x30 on Windows, of cls on Linux) | |
-| enqueue | the first direct call after that use | RVA 0x55905F0 |
+| enqueue | the first direct call after that use | RVA 0x5591250 |
 | ResolvedHandle | the `lea reg, [rsp+R]` just before that call; stores of 8, 8, 4 and 8 bytes at R, R+8, R+0x10, R+0x14 | |
-| type table | the last rip-relative qword load before the class use, other than the storage | RVA 0xAD744C0 |
+| type table | the last rip-relative qword load before the class use, other than the storage | RVA 0xA23B730 |
 
+- The receiver map was a registry field (`lea M, [registry+Z]`, Z = 0x698), and now sits in
+  an object the registry points to: `mov edi, 0x110; add rdi, [registry+0x568]`. The bridge
+  accepts both, and also `mov B, [registry+P]; lea M, [B+Z]` and `mov M, [registry+P];
+  add M, Z`. When the map is behind a pointer, a null pointer means no receivers.
 - A `ResolvedHandle` is `{ registry, type object, u32 brick, u64 handle }` (packed to 4, so
   the handle is at +0x14 and its valid bit is bit 0 of +0x18).
 - Each receiver handle resolves through `component_data` (the storage the dispatcher reads is
